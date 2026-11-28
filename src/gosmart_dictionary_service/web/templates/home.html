@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}{{ app_name }} — Terminology Dictionary &amp; Ontology Service{% endblock %}
+
+{% block content %}
+<section class="card hero">
+  <h1>GoSmart Health Dictionary Service</h1>
+  <p class="lead">
+    Unified clinical terminology (SNOMED CT, LOINC, ICD-10-CM, UCUM) and DICOM standard knowledge graph
+    with NLU-grounded AI lookup, ontology drill-down, self-service API keys, and REST/MCP integration.
+  </p>
+  <div class="btn-row">
+    {% if current_user %}
+      <a href="/chat" class="btn btn-primary">Open AI Chat</a>
+      <a href="/explore" class="btn btn-secondary">Ontology Explorer</a>
+      <a href="/keys" class="btn btn-secondary">API Keys &amp; MCP Setup</a>
+      <a href="/docs" class="btn btn-secondary">Explore REST API</a>
+    {% else %}
+      <a href="/register" class="btn btn-primary">Create Account</a>
+      <a href="/login" class="btn btn-secondary">Log In</a>
+      <a href="/docs" class="btn btn-secondary">Explore REST API</a>
+    {% endif %}
+  </div>
+</section>
+
+<section class="grid">
+  <div class="card">
+    <h2>1. Register &amp; Verify</h2>
+    <p class="muted">
+      Create an account with your email and password. Confirm your email address via our
+      transactional verification link to activate access.
+    </p>
+    <a href="/register">Go to Registration &rarr;</a>
+  </div>
+
+  <div class="card">
+    <h2>2. Generate API Keys &amp; Connect MCP</h2>
+    <p class="muted">
+      Issue scoped <code class="mono">X-API-Key</code> credentials (<code class="mono">gs_dict_...</code>)
+      and copy or download ready-to-use MCP config JSON for Cursor, Claude, Gemini CLI, and Antigravity.
+    </p>
+    <a href="/keys#mcp-setup">Manage API Keys &amp; MCP Setup &rarr;</a>
+  </div>
+
+  <div class="card">
+    <h2>3. Grounded AI Chat &amp; Drill-Down</h2>
+    <p class="muted">
+      Query Clinical Terminologies and the DICOM standard in natural language with NLU-guided hybrid search,
+      tabular FHIR citations, and interactive ontology drill-down.
+    </p>
+    <a href="/chat">Open AI Chat &rarr;</a>
+  </div>
+</section>
+{% endblock %}
