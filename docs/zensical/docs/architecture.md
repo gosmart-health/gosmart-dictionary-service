@@ -330,7 +330,7 @@ Following `gosmart-graphite`'s decoupled vector index architecture, embeddings a
   - `SYNONYM` — e.g., `"Clinical synonym: Blood clot in lung artery"`
   - `DEFINITION` — e.g., `"DICOM Element (0018,0050) SliceThickness [DS]: Nominal slice thickness, in mm."`
 - **Multi-Model Coexistence:** Multiple embedding providers/models (configured via `:LLM_Config` `tag`, such as local Ollama `nomic-embed-text`, Vertex AI `gemini-embedding-001`, or offline GNN vectors) coexist in the graph, filtered by `e.modelTag` without mutating `:Concept` nodes.
-- **Cypher 25 + Legacy Compatibility:** Vector queries use Cypher 25 `SEARCH ... IN (VECTOR INDEX ...)` with automatic fallback to `CALL db.index.vector.queryNodes(...)` and exact cosine similarity fallback when post-filtering saturates HNSW candidate pools.
+- **Native Cypher 25 `SEARCH`:** Both full-text (`SEARCH ... IN (FULLTEXT INDEX ...)`) and HNSW vector (`SEARCH ... IN (VECTOR INDEX ...)`) queries use native Cypher 25 `SEARCH` clauses (requiring Neo4j `2026.09+`), with filter-aware `LIMIT` headroom on full-text lookups to prevent post-filter candidate starvation.
 
 ### 4.4 Graph Neural Network (GNN) Capabilities & Offline Compute Model
 
