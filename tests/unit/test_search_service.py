@@ -19,7 +19,15 @@ from gosmart_dictionary_service.model.search import (
 )
 from gosmart_dictionary_service.service.nlu_service import ClinicalNLUService
 from gosmart_dictionary_service.service.search_service import (
+    _CONCEPT_FULLTEXT_CYPHER,
+    _DICOM_ELEMENT_FULLTEXT_CYPHER,
+    _DICOM_STRUCTURE_FULLTEXT_CYPHER,
+    _DICOM_STRUCTURE_RELATED_CYPHER,
+    _DICOM_VECTOR_SEARCH_CYPHER,
+    _LOOKUP_DICOM_BY_ID_CYPHER,
+    _LOOKUP_DICOM_STRUCTURE_BY_CODE_CYPHER,
     SearchService,
+    _compute_fulltext_index_limit,
     build_lucene_query,
     cosine_similarity,
 )
@@ -589,3 +597,92 @@ def test_inspect_entity_builds_neighborhood_nodes_and_edges_for_concept_and_dico
     )
     assert url.startswith("/explore?")
     assert "vocab=LOINC" in url
+
+
+def test_cypher25_search_queries_use_native_search_clause() -> None:
+    for query, idx_name in (
+        (_CONCEPT_FULLTEXT_CYPHER, "concept_fulltext_idx"),
+        (_DICOM_ELEMENT_FULLTEXT_CYPHER, "dicom_element_fulltext_idx"),
+        (_DICOM_STRUCTURE_FULLTEXT_CYPHER, "dicom_structure_fulltext_idx"),
+    ):
+        assert "CALL db.index." not in query
+        assert "SEARCH " in query
+        assert f"FULLTEXT INDEX {idx_name}" in query
+        assert "LIMIT $index_limit" in query
+        assert "SCORE AS score" in query
+
+    assert "CALL db.index." not in _DICOM_VECTOR_SEARCH_CYPHER
+    assert "SEARCH " in _DICOM_VECTOR_SEARCH_CYPHER
+    assert "VECTOR INDEX embedding_vector_idx" in _DICOM_VECTOR_SEARCH_CYPHER
+    assert "LIMIT $fetch_k" in _DICOM_VECTOR_SEARCH_CYPHER
+    assert "SCORE AS score" in _DICOM_VECTOR_SEARCH_CYPHER
+
+
+def test_dicom_queries_use_dynamic_modality_lookup() -> None:
+    for query, expr in (
+        (_LOOKUP_DICOM_BY_ID_CYPHER, "properties(n)['modality']"),
+        (_LOOKUP_DICOM_STRUCTURE_BY_CODE_CYPHER, "properties(n)['modality']"),
+        (_DICOM_STRUCTURE_RELATED_CYPHER, "properties(s)['modality']"),
+    ):
+        assert ".modality" not in query
+        assert expr in query
+
+
+def test_compute_fulltext_index_limit_headroom_scaling() -> None:
+    assert _compute_fulltext_index_limit(0) == 250
+    assert _compute_fulltext_index_limit(40) == 250
+    assert _compute_fulltext_index_limit(100) == 500
+    assert _compute_fulltext_index_limit(40, has_filters=True) == 2_500
+    assert _compute_fulltext_index_limit(200, has_filters=True) == 5_000
+    assert _compute_fulltext_index_limit(40, test_id="test_case") == 20_000
+    assert _compute_fulltext_index_limit(10_000, test_id="test_case") == 100_000
+
+
+def test_search_passes_index_limit_for_clinical_and_dicom_fulltext() -> None:
+    fake_client = _FakeNeo4jClient({})
+    nlu = ClinicalNLUService(client=fake_client, synthesize_fn=lambda *_: [])  # type: ignore[arg-type]
+    svc = SearchService(client=fake_client, embedding_service=_FakeEmbeddingService(), nlu_service=nlu)  # type: ignore[arg-type]
+    svc.llm_config_service = _FakeLLMConfigService(_make_dummy_llm_config())  # type: ignore[assignment]
+
+    # Unfiltered clinical search (limit=10 -> per_phrase_limit=20 -> candidate_limit=100 -> index_limit=500)
+    svc.search_sync(
+        "acute pneumonia",
+        entity_types=[SearchEntityType.CONCEPT],
+        rerank_with_embeddings=False,
+        expand_with_llm=False,
+        limit=10,
+    )
+    concept_calls = [(q, p) for q, p in fake_client.calls if "concept_fulltext_idx" in q]
+    assert len(concept_calls) == 1
+    assert concept_calls[0][1]["index_limit"] == 500
+
+    # Filtered clinical search with vocabulary + test_id scales headroom up
+    fake_client.calls.clear()
+    svc.search_sync(
+        "acute pneumonia",
+        entity_types=[SearchEntityType.CONCEPT],
+        vocabularies=["LOINC"],
+        rerank_with_embeddings=False,
+        expand_with_llm=False,
+        limit=10,
+        test_id="unit_test_isolation",
+    )
+    concept_calls = [(q, p) for q, p in fake_client.calls if "concept_fulltext_idx" in q]
+    assert len(concept_calls) == 1
+    assert concept_calls[0][1]["index_limit"] == 20_000
+
+    # DICOM element + structure subset passes index_limit to both full-text queries
+    fake_client.calls.clear()
+    svc.search_sync(
+        "slice thickness",
+        entity_types=[SearchEntityType.DICOM_ELEMENT, SearchEntityType.DICOM_MODULE],
+        rerank_with_embeddings=False,
+        expand_with_llm=False,
+        limit=5,
+    )
+    elem_calls = [(q, p) for q, p in fake_client.calls if "dicom_element_fulltext_idx" in q]
+    struct_calls = [(q, p) for q, p in fake_client.calls if "dicom_structure_fulltext_idx" in q]
+    assert len(elem_calls) == 1
+    assert elem_calls[0][1]["index_limit"] == 250
+    assert len(struct_calls) == 1
+    assert struct_calls[0][1]["index_limit"] == 2_500

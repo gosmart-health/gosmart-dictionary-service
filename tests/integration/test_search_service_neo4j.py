@@ -9,6 +9,7 @@ Follows AGENTS.md testing rules:
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
@@ -25,7 +26,16 @@ from gosmart_dictionary_service.service.search_service import SearchService
 TEST_ID = "test_search_service_neo4j"
 
 
-def test_search_service_isolated_graph_operations() -> None:
+def _assert_no_neo4j_deprecation_warnings(caplog: pytest.LogCaptureFixture) -> None:
+    dep_records = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.name == "neo4j.notifications" and ("DEPRECATION" in rec.getMessage() or "01N01" in rec.getMessage())
+    ]
+    assert dep_records == [], f"Unexpected Neo4j deprecation notifications: {dep_records}"
+
+
+def test_search_service_isolated_graph_operations(caplog: pytest.LogCaptureFixture) -> None:
     """Verify lookup, forward/reverse/shared-axis related aggregation, crosswalk, expand, subsumes, and NLU alerts."""
 
     async def _run() -> None:
@@ -178,6 +188,18 @@ def test_search_service_isolated_graph_operations() -> None:
             assert resp.hits[0].coding.code == "T-87279-6"
             assert any(r.coding.code == "T-24627-2" for r in resp.hits[0].related)
 
+            # Full-text Cypher 25 SEARCH against isolated test_id subgraph (verifies post-filter recall)
+            ft_resp = await svc.search(
+                "Test Bacterial pneumonia",
+                entity_types=[SearchEntityType.CONCEPT],
+                rerank_with_embeddings=False,
+                limit=5,
+                test_id=TEST_ID,
+            )
+            assert ft_resp.total_hits >= 1
+            ft_codes = {h.coding.code for h in ft_resp.hits}
+            assert "T-53084003" in ft_codes
+
             # Dynamic schema alert on unloaded RxNorm against isolated test_id graph
             rx_resp = await svc.search("RxNorm 1191", rerank_with_embeddings=False, test_id=TEST_ID)
             assert rx_resp.total_hits == 0
@@ -214,10 +236,12 @@ def test_search_service_isolated_graph_operations() -> None:
         finally:
             await client.close()
 
-    asyncio.run(_run())
+    with caplog.at_level(logging.WARNING, logger="neo4j.notifications"):
+        asyncio.run(_run())
+    _assert_no_neo4j_deprecation_warnings(caplog)
 
 
-def test_search_service_production_readonly_smoke() -> None:
+def test_search_service_production_readonly_smoke(caplog: pytest.LogCaptureFixture) -> None:
     """Read-only smoke test against production Neo4j dictionary (skips if empty or offline)."""
 
     async def _run() -> None:
@@ -271,4 +295,6 @@ def test_search_service_production_readonly_smoke() -> None:
         finally:
             await client.close()
 
-    asyncio.run(_run())
+    with caplog.at_level(logging.WARNING, logger="neo4j.notifications"):
+        asyncio.run(_run())
+    _assert_no_neo4j_deprecation_warnings(caplog)

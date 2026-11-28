@@ -1,61 +1,127 @@
-# Implementation Plan: GitHub Actions CI for Ruff & Isolated Unit Tests
+# Implementation Plan: Migrate Neo4j Full-Text & Vector Index Queries to Cypher 25 `SEARCH`
 
 ## Goal
 
-Configure a Linux-only GitHub Actions CI workflow that automatically enforces Ruff code quality checks and runs the isolated unit test suite (`tests/unit`) whenever a Pull Request targets `dev` (developer integration) or `main` (release manager merge).
+Eliminate Neo4j Cypher 25 deprecation warnings (`gql_status='01N01'`: `db.index.fulltext.queryNodes is deprecated. It is replaced by SEARCH.`) by migrating all full-text and vector index queries in `SearchService` to native Cypher 25 `SEARCH` clauses. Because this is a new service with no external backward-compatibility requirement, all queries will target Cypher 25 directly (Neo4j `2026.09+`) with no legacy Cypher 5 fallback paths.
 
 ---
 
-## Phase 1 Audit Results (`tests/unit`)
+## Root Cause & Audit Findings
 
-All **18 test modules** (**173 tests**) under [`tests/unit/`](./tests/unit) were audited and executed locally with all IPv4/IPv6 network connections (`socket.socket.connect`) blocked:
-
-- **Result**: `173 passed in 10.22s` with network sockets disabled (`uv run ruff check .` and `uv run ruff format --check .` also pass).
-- **External Resources**:
-  - **Neo4j**: Fully mocked/stubbed (`_MockNeo4jClient`, `_FakeNeo4jClient`, `InMemoryUserService`, `MagicMock`/`AsyncMock`, and patched `Neo4jClient.connect` / `verify_connectivity` / `close` in [`tests/conftest.py`](./tests/conftest.py)).
-  - **LLMs (Ollama / Vertex AI / Google AI / Genkit)**: Fully stubbed via injected `synthesize_fn`, `generate_fn`, and `embed_fn` callbacks; `test_embedding_service_genkit_client_builds_and_caches_providers` only constructs in-memory `Genkit` client objects without network calls.
-  - **Email (Brevo HTTP API)**: Tested via `httpx.MockTransport` and `DEV_MODE=True` local fallback (`tests/unit/test_auth_and_email.py`).
-  - **Environment / Filesystem**: Tests use `make_test_settings()` (`_env_file=None`) and temporary directories (`tmp_path`, `tempfile.TemporaryDirectory`); `nlu_models/intent_models.zip` and `training/` are tracked in git; `gosmart-clinical-nlu` is publicly accessible (HTTP 200).
-  - **Optional Local Seed Data**: `test_real_dicom_seed_files_validate_and_convert_cleanly` in [`tests/unit/test_dicom_models.py`](./tests/unit/test_dicom_models.py) is guarded by `@pytest.mark.skipif(not DATA_SOURCE_DICOM_DIR.exists(), ...)`, so on a clean CI checkout (`./data-source/dicom` absent) it skips cleanly (`172 passed, 1 skipped`).
-
----
-
-## Phase 2 Proposed Workflow Design (`.github/workflows/ci.yml`)
-
-### Workflow Specification
-
-1. **Triggers (`on`)**:
-   - `pull_request` targeting `branches: [dev, main]`
-   - *(Optional alternative)* Add `workflow_dispatch` for manual re-runs or `push` on `[dev, main]` if post-merge verification is desired.
-2. **Runner & Target Platform**:
-   - `runs-on: ubuntu-latest` **only** (no macOS or Windows matrix targets).
-3. **Concurrency**:
-   - Group by `${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: true` so new commits pushed to a PR cancel stale runs.
-4. **Permissions**:
-   - Minimal read-only token (`permissions: contents: read`).
-5. **Steps**:
-   1. `actions/checkout@v4`
-   2. `astral-sh/setup-uv@v5` with `enable-cache: true` and `python-version-file: .python-version` (Python `3.14`)
-   3. `uv sync --locked --group dev` (installs runtime + `dev` tools `ruff` and `pytest` reproducibly from `uv.lock`; omits `docs` group `zensical` for faster CI)
-   4. `uv run ruff check .`
-   5. `uv run ruff format --check .` *(recommended per `AGENTS.md` linting gate)*
-   6. `uv run pytest tests/unit -v`
-
-### Alternatives & Open Questions for Approval
-
-1. **Formatting Check**: Include `uv run ruff format --check .` alongside `uv run ruff check .`? *(Recommended — matches `AGENTS.md`.)*
-2. **Triggers**: Keep strictly `pull_request` to `[dev, main]`, or also include `workflow_dispatch` / `push` to `[dev, main]`?
-3. **Dependency Sync**: Use `uv sync --locked --group dev` (faster, only lint + unit test deps) or `uv sync --locked --all-groups`?
-4. **Documentation**: Also mention the CI workflow in [`README.md`](./README.md), or keep changes strictly to `.github/workflows/ci.yml`?
+- **Neo4j Cypher 25 Deprecations:**
+  - `db.index.vector.queryNodes()` was deprecated in Cypher 25 as of **Neo4j 2026.04**.
+  - `db.index.fulltext.queryNodes()` was deprecated in Cypher 25 as of **Neo4j 2026.10** (full-text `SEARCH` was introduced in **Neo4j 2026.09**).
+- **Affected Queries in [`src/gosmart_dictionary_service/service/search_service.py`](./src/gosmart_dictionary_service/service/search_service.py):**
+  1. `_CONCEPT_FULLTEXT_CYPHER` (`concept_fulltext_idx`)
+  2. `_DICOM_ELEMENT_FULLTEXT_CYPHER` (`dicom_element_fulltext_idx`)
+  3. `_DICOM_STRUCTURE_FULLTEXT_CYPHER` (`dicom_structure_fulltext_idx`)
+  4. `_DICOM_VECTOR_SEARCH_CYPHER` (`embedding_vector_idx`)
+- **Post-Filtering Caveat (`FULLTEXT INDEX`):**
+  - Cypher 25 `SEARCH ... IN (FULLTEXT INDEX ... LIMIT $index_limit)` requires a non-null `LIMIT` (`0 <= top_k <= 2147483647`) and does **not** support an in-index `WHERE` subclause.
+  - Any `WHERE` predicates (`$test_id`, `$vocabs`, `$domains`, `$valid_only`, `$standard_only`, `$labels`) execute as post-filters after the index returns `top_k` hits.
+  - Therefore, `$index_limit` must over-fetch relative to the final `$candidate_limit` / `$limit` so restrictive filters (especially vocabulary/domain filters and `test_id`-isolated integration tests running alongside production concepts) are not starved.
 
 ---
 
-## Implementation Steps (After Approval)
+## Proposed Design & Code Changes
 
-1. Create `.github/workflows/ci.yml` with the approved configuration.
-2. Optionally update [`README.md`](./README.md) Development section if approved.
-3. Verify locally:
-   - `uv run ruff check .`
-   - `uv run ruff format --check .`
-   - `uv run pytest tests/unit -v`
-4. Note: `dev` branch does not exist on `origin` yet; create `dev` from `main` when ready for developer PRs.
+### 1. Cypher 25 `SEARCH` Query Migration ([`src/gosmart_dictionary_service/service/search_service.py`](./src/gosmart_dictionary_service/service/search_service.py))
+
+1. **`_CONCEPT_FULLTEXT_CYPHER`**:
+   ```cypher
+   MATCH (c:Concept)
+   SEARCH c IN (
+       FULLTEXT INDEX concept_fulltext_idx
+       FOR $lucene_query
+       LIMIT $index_limit
+   ) SCORE AS score
+   WHERE (($test_id IS NULL AND c.test_id IS NULL) OR ($test_id IS NOT NULL AND c.test_id = $test_id))
+     AND ($vocabs IS NULL OR c.vocabulary_id IN $vocabs)
+     AND ($domains IS NULL OR c.domain_id IN $domains)
+     AND (NOT $valid_only OR c.invalid_reason IS NULL)
+     AND (NOT $standard_only OR c.standard_concept = 'S')
+   RETURN ...
+   ORDER BY lexical_score DESC
+   LIMIT $candidate_limit
+   ```
+
+2. **`_DICOM_ELEMENT_FULLTEXT_CYPHER`**:
+   ```cypher
+   MATCH (e:DicomElement)
+   SEARCH e IN (
+       FULLTEXT INDEX dicom_element_fulltext_idx
+       FOR $lucene_query
+       LIMIT $index_limit
+   ) SCORE AS score
+   WHERE (($test_id IS NULL AND e.test_id IS NULL) OR ($test_id IS NOT NULL AND e.test_id = $test_id))
+     AND (NOT $valid_only OR coalesce(e.is_retired, false) = false)
+   RETURN ...
+   ORDER BY lexical_score DESC
+   LIMIT $limit
+   ```
+
+3. **`_DICOM_STRUCTURE_FULLTEXT_CYPHER`**:
+   ```cypher
+   MATCH (n)
+   SEARCH n IN (
+       FULLTEXT INDEX dicom_structure_fulltext_idx
+       FOR $lucene_query
+       LIMIT $index_limit
+   ) SCORE AS score
+   WHERE (($test_id IS NULL AND n.test_id IS NULL) OR ($test_id IS NOT NULL AND n.test_id = $test_id))
+     AND any(lbl IN labels(n) WHERE lbl IN $labels)
+   RETURN ...
+   ORDER BY lexical_score DESC
+   LIMIT $limit
+   ```
+
+4. **`_DICOM_VECTOR_SEARCH_CYPHER`**:
+   ```cypher
+   MATCH (emb:Embedding)
+   SEARCH emb IN (
+       VECTOR INDEX embedding_vector_idx
+       FOR $query_vec
+       LIMIT $fetch_k
+   ) SCORE AS score
+   WHERE (($test_id IS NULL AND emb.test_id IS NULL) OR ($test_id IS NOT NULL AND emb.test_id = $test_id))
+     AND emb.modelTag = $model_tag
+   MATCH (emb)-[:EMBEDS]->(n)
+   WHERE ...
+   WITH n, max(score) AS vector_score
+   RETURN ...
+   ORDER BY vector_score DESC
+   LIMIT $limit
+   ```
+
+### 2. Over-Fetch Sizing Helper (`_compute_fulltext_index_limit`)
+
+Add a pure helper in [`src/gosmart_dictionary_service/service/search_service.py`](./src/gosmart_dictionary_service/service/search_service.py) to calculate `$index_limit` in a single database round-trip without starving post-filters:
+
+- **Unfiltered clinical / DICOM full-text:** `max(target_limit * 5, 250)`
+- **Filtered (e.g., `vocabs`, `domains`, `standard_only`, or subset of DICOM structure labels):** `max(target_limit * 25, 2500)`
+- **`test_id`-isolated queries (coexisting with full production graphs):** `max(target_limit * 50, 20000)`
+- Bounded by a safe hard cap (e.g., `100_000`) so `LIMIT` always remains a valid non-negative 32-bit integer.
+
+### 3. Tests
+
+- **Unit Tests ([`tests/unit/test_search_service.py`](./tests/unit/test_search_service.py)):**
+  - Verify all 4 index Cypher constants use Cypher 25 `SEARCH ... IN (FULLTEXT INDEX ...)` / `SEARCH ... IN (VECTOR INDEX ...)` and contain no deprecated `CALL db.index.` calls.
+  - Verify `_compute_fulltext_index_limit` scales appropriately across unfiltered, filtered (`vocabs`, `domains`, `standard_only`), and `test_id`-scoped searches, and never exceeds the upper cap.
+  - Verify `SearchService._search_clinical` and `SearchService._search_dicom` pass `index_limit` in query parameters.
+- **Integration Tests ([`tests/integration/test_search_service_neo4j.py`](./tests/integration/test_search_service_neo4j.py)):**
+  - Add a full-text search assertion inside `test_search_service_isolated_graph_operations` (against `test_id`-isolated synthetic concepts) to verify post-filter recall alongside production data.
+  - Capture `neo4j.notifications` logs during live full-text searches and assert no `DEPRECATION` (`01N01`) warnings are emitted.
+
+### 4. Documentation Updates (`AGENTS.md` §1)
+
+- Update [`docs/design_notes/architecture.md`](./docs/design_notes/architecture.md) and [`docs/zensical/docs/architecture.md`](./docs/zensical/docs/architecture.md) to reflect native Cypher 25 `SEARCH` for both full-text and vector indexes (removing the outdated Cypher 5 `CALL db.index.vector.queryNodes(...)` fallback note).
+- Note the Neo4j `2026.09+` / Cypher 25 requirement in [`README.md`](./README.md).
+
+---
+
+## Verification Steps (After Approval)
+
+1. `uv run ruff check .`
+2. `uv run ruff format --check .`
+3. `uv run pytest tests/unit -v`
+4. `uv run pytest tests/integration/test_search_service_neo4j.py -v` (verifies live Cypher 25 `SEARCH` execution with zero deprecation warnings when Neo4j is reachable)

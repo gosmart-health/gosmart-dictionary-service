@@ -223,7 +223,7 @@ RETURN n.id AS id,
        coalesce(n.is_retired, false) AS is_retired,
        n.description AS description,
        n.ciod_name AS ciod_name,
-       n.modality AS modality,
+       properties(n)['modality'] AS modality,
        n.basic_profile AS basic_profile,
        n.link_to_standard AS link_to_standard,
        coalesce(n.system_uri, '') AS system_uri,
@@ -255,7 +255,7 @@ RETURN n.id AS id,
        coalesce(n.is_retired, false) AS is_retired,
        n.description AS description,
        n.ciod_name AS ciod_name,
-       n.modality AS modality,
+       properties(n)['modality'] AS modality,
        n.basic_profile AS basic_profile,
        n.link_to_standard AS link_to_standard,
        coalesce(n.system_uri, '') AS system_uri,
@@ -275,7 +275,7 @@ CALL (n) {
            s.sop_class_uid AS code,
            s.name AS display,
            coalesce(s.system_uri, 'http://gosmart.health/terminology/dicom-sop-class') AS system_uri,
-           {modality: s.modality} AS extra_props
+           {modality: properties(s)['modality']} AS extra_props
     LIMIT $limit
     UNION ALL
     MATCH (n:DicomSOPClass)-[:IMPLEMENTS_CIOD]->(c:DicomCIOD)
@@ -375,8 +375,12 @@ LIMIT $limit
 """
 
 _CONCEPT_FULLTEXT_CYPHER: LiteralString = """
-CALL db.index.fulltext.queryNodes('concept_fulltext_idx', $lucene_query)
-YIELD node AS c, score
+MATCH (c:Concept)
+SEARCH c IN (
+    FULLTEXT INDEX concept_fulltext_idx
+    FOR $lucene_query
+    LIMIT $index_limit
+) SCORE AS score
 WHERE (($test_id IS NULL AND c.test_id IS NULL) OR ($test_id IS NOT NULL AND c.test_id = $test_id))
   AND ($vocabs IS NULL OR c.vocabulary_id IN $vocabs)
   AND ($domains IS NULL OR c.domain_id IN $domains)
@@ -605,8 +609,12 @@ LIMIT 1
 """
 
 _DICOM_ELEMENT_FULLTEXT_CYPHER: LiteralString = """
-CALL db.index.fulltext.queryNodes('dicom_element_fulltext_idx', $lucene_query)
-YIELD node AS e, score
+MATCH (e:DicomElement)
+SEARCH e IN (
+    FULLTEXT INDEX dicom_element_fulltext_idx
+    FOR $lucene_query
+    LIMIT $index_limit
+) SCORE AS score
 WHERE (($test_id IS NULL AND e.test_id IS NULL) OR ($test_id IS NOT NULL AND e.test_id = $test_id))
   AND (NOT $valid_only OR coalesce(e.is_retired, false) = false)
 RETURN e.id AS id,
@@ -627,8 +635,12 @@ LIMIT $limit
 """
 
 _DICOM_STRUCTURE_FULLTEXT_CYPHER: LiteralString = """
-CALL db.index.fulltext.queryNodes('dicom_structure_fulltext_idx', $lucene_query)
-YIELD node AS n, score
+MATCH (n)
+SEARCH n IN (
+    FULLTEXT INDEX dicom_structure_fulltext_idx
+    FOR $lucene_query
+    LIMIT $index_limit
+) SCORE AS score
 WHERE (($test_id IS NULL AND n.test_id IS NULL) OR ($test_id IS NOT NULL AND n.test_id = $test_id))
   AND any(lbl IN labels(n) WHERE lbl IN $labels)
 RETURN n.id AS id,
@@ -644,8 +656,12 @@ LIMIT $limit
 """
 
 _DICOM_VECTOR_SEARCH_CYPHER: LiteralString = """
-CALL db.index.vector.queryNodes('embedding_vector_idx', $fetch_k, $query_vec)
-YIELD node AS emb, score
+MATCH (emb:Embedding)
+SEARCH emb IN (
+    VECTOR INDEX embedding_vector_idx
+    FOR $query_vec
+    LIMIT $fetch_k
+) SCORE AS score
 WHERE (($test_id IS NULL AND emb.test_id IS NULL) OR ($test_id IS NOT NULL AND emb.test_id = $test_id))
   AND emb.modelTag = $model_tag
 MATCH (emb)-[:EMBEDS]->(n)
@@ -677,6 +693,30 @@ LIMIT $limit
 # -----------------------------------------------------------------------------
 # Pure Helpers
 # -----------------------------------------------------------------------------
+
+_FULLTEXT_INDEX_LIMIT_MAX = 100_000
+
+
+def _compute_fulltext_index_limit(
+    target_limit: int,
+    *,
+    has_filters: bool = False,
+    test_id: Optional[str] = None,
+) -> int:
+    """Size the mandatory Cypher 25 `SEARCH ... FULLTEXT INDEX ... LIMIT` headroom.
+
+    Full-text `SEARCH` evaluates enclosing `MATCH ... WHERE` predicates as post-filters after
+    retrieving `top_k` Lucene hits. Over-fetching proportional to filter selectivity prevents
+    candidate starvation when narrowing by vocabularies, domains, labels, or `test_id`.
+    """
+    safe_target = max(int(target_limit), 1)
+    if test_id is not None:
+        raw = max(safe_target * 50, 20_000)
+    elif has_filters:
+        raw = max(safe_target * 25, 2_500)
+    else:
+        raw = max(safe_target * 5, 250)
+    return min(raw, _FULLTEXT_INDEX_LIMIT_MAX)
 
 
 def escape_lucene_term(term: str) -> str:
@@ -2001,10 +2041,16 @@ class SearchService:
             return []
 
         candidate_limit = max(limit * 5, 40)
+        index_limit = _compute_fulltext_index_limit(
+            candidate_limit,
+            has_filters=bool(vocabularies or domains or standard_only),
+            test_id=test_id,
+        )
         lexical_rows = await self.client.execute_query(
             _CONCEPT_FULLTEXT_CYPHER,
             {
                 "lucene_query": lucene_query,
+                "index_limit": index_limit,
                 "vocabs": vocabularies,
                 "domains": domains,
                 "valid_only": valid_only,
@@ -2166,10 +2212,15 @@ class SearchService:
         # 1) Lexical retrieval over DICOM full-text indexes
         if lucene_query:
             if SearchEntityType.DICOM_ELEMENT in entity_types:
+                elem_index_limit = _compute_fulltext_index_limit(
+                    fetch_limit,
+                    test_id=test_id,
+                )
                 elem_rows = await self.client.execute_query(
                     _DICOM_ELEMENT_FULLTEXT_CYPHER,
                     {
                         "lucene_query": lucene_query,
+                        "index_limit": elem_index_limit,
                         "valid_only": valid_only,
                         "limit": fetch_limit,
                         "test_id": test_id,
@@ -2185,10 +2236,16 @@ class SearchService:
                 lbl for lbl in labels if lbl in {"DicomCIOD", "DicomModule", "DicomMacro", "DicomSOPClass"}
             ]
             if struct_labels:
+                struct_index_limit = _compute_fulltext_index_limit(
+                    fetch_limit,
+                    has_filters=len(struct_labels) < 4,
+                    test_id=test_id,
+                )
                 struct_rows = await self.client.execute_query(
                     _DICOM_STRUCTURE_FULLTEXT_CYPHER,
                     {
                         "lucene_query": lucene_query,
+                        "index_limit": struct_index_limit,
                         "labels": struct_labels,
                         "limit": fetch_limit,
                         "test_id": test_id,

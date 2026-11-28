@@ -24,6 +24,7 @@ and Genkit-powered LLM flows for terminology resolution and enrichment.
 
 - Python 3.14 (pinned in [`.python-version`](./.python-version))
 - [uv](https://docs.astral.sh/uv/)
+- Neo4j `2026.09+` (Cypher 25 native `SEARCH` clause for full-text and vector index queries)
 
 ## Project layout
 
