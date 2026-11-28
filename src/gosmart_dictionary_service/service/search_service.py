@@ -223,7 +223,7 @@ RETURN n.id AS id,
        coalesce(n.is_retired, false) AS is_retired,
        n.description AS description,
        n.ciod_name AS ciod_name,
-       n.modality AS modality,
+       properties(n)['modality'] AS modality,
        n.basic_profile AS basic_profile,
        n.link_to_standard AS link_to_standard,
        coalesce(n.system_uri, '') AS system_uri,
@@ -255,7 +255,7 @@ RETURN n.id AS id,
        coalesce(n.is_retired, false) AS is_retired,
        n.description AS description,
        n.ciod_name AS ciod_name,
-       n.modality AS modality,
+       properties(n)['modality'] AS modality,
        n.basic_profile AS basic_profile,
        n.link_to_standard AS link_to_standard,
        coalesce(n.system_uri, '') AS system_uri,
@@ -275,7 +275,7 @@ CALL (n) {
            s.sop_class_uid AS code,
            s.name AS display,
            coalesce(s.system_uri, 'http://gosmart.health/terminology/dicom-sop-class') AS system_uri,
-           {modality: s.modality} AS extra_props
+           {modality: properties(s)['modality']} AS extra_props
     LIMIT $limit
     UNION ALL
     MATCH (n:DicomSOPClass)-[:IMPLEMENTS_CIOD]->(c:DicomCIOD)

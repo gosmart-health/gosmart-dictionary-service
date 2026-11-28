@@ -22,7 +22,10 @@ from gosmart_dictionary_service.service.search_service import (
     _CONCEPT_FULLTEXT_CYPHER,
     _DICOM_ELEMENT_FULLTEXT_CYPHER,
     _DICOM_STRUCTURE_FULLTEXT_CYPHER,
+    _DICOM_STRUCTURE_RELATED_CYPHER,
     _DICOM_VECTOR_SEARCH_CYPHER,
+    _LOOKUP_DICOM_BY_ID_CYPHER,
+    _LOOKUP_DICOM_STRUCTURE_BY_CODE_CYPHER,
     SearchService,
     _compute_fulltext_index_limit,
     build_lucene_query,
@@ -613,6 +616,16 @@ def test_cypher25_search_queries_use_native_search_clause() -> None:
     assert "VECTOR INDEX embedding_vector_idx" in _DICOM_VECTOR_SEARCH_CYPHER
     assert "LIMIT $fetch_k" in _DICOM_VECTOR_SEARCH_CYPHER
     assert "SCORE AS score" in _DICOM_VECTOR_SEARCH_CYPHER
+
+
+def test_dicom_queries_use_dynamic_modality_lookup() -> None:
+    for query, expr in (
+        (_LOOKUP_DICOM_BY_ID_CYPHER, "properties(n)['modality']"),
+        (_LOOKUP_DICOM_STRUCTURE_BY_CODE_CYPHER, "properties(n)['modality']"),
+        (_DICOM_STRUCTURE_RELATED_CYPHER, "properties(s)['modality']"),
+    ):
+        assert ".modality" not in query
+        assert expr in query
 
 
 def test_compute_fulltext_index_limit_headroom_scaling() -> None:
