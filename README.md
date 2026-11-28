@@ -29,6 +29,7 @@ and Genkit-powered LLM flows for terminology resolution and enrichment.
 
 ```
 gosmart-dictionary-service/
+├── .github/workflows/ci.yml           # Linux CI workflow (Ruff lint/format + isolated unit tests)
 ├── pyproject.toml                     # Project metadata, dependencies, NLU entry points, tool config
 ├── .env.example                       # Sample GOSMART_DS_* configuration
 ├── training/                          # spaCy NLU training corpus (`config.json`, `find_coding_schema/`)
@@ -258,10 +259,20 @@ the IDE HTTP client against a running server.
 ## Development
 
 ```bash
-uv run pytest            # run the test suite
-uv run ruff check .      # lint
-uv run ruff format .     # format
+uv run pytest tests/unit         # run isolated unit tests (no external DB/LLM required)
+uv run pytest                    # run full suite (integration tests auto-skip when Neo4j is offline)
+uv run ruff check .              # lint
+uv run ruff format --check .     # verify formatting
+uv run ruff format .             # auto-format
 ```
+
+### Continuous Integration (GitHub Actions)
+
+[`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on `ubuntu-latest` (Linux only) for every **pull request** and **push** targeting `dev` (staging) or `main` (release):
+
+1. Installs all dependency groups reproducibly with `uv sync --locked --all-groups` (Python `3.14`).
+2. Runs `uv run ruff check .` and `uv run ruff format --check .`.
+3. Runs `uv run pytest tests/unit -v`.
 
 ## Documentation site
 
