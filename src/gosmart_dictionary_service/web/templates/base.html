@@ -30,6 +30,17 @@
           <a href="/explore" class="{% if active_page == 'explore' %}active{% endif %}">Explorer</a>
           <a href="/docs">API Docs</a>
           <span class="nav-user">
+            {% if user_quota %}
+              <span
+                id="nav-quota-badge"
+                class="pill pill-quota {% if user_quota.is_unlimited %}pill-active{% elif user_quota.limit_rate_per_5h == 0 %}pill-revoked{% elif user_quota.limit_rate_per_5h <= 10 %}pill-warn{% else %}pill-info{% endif %}"
+                data-unlimited="{{ '1' if user_quota.is_unlimited else '0' }}"
+                data-limit-per-5h="{{ '' if user_quota.is_unlimited else user_quota.limit_per_5h }}"
+                data-remaining="{{ '' if user_quota.is_unlimited else user_quota.limit_rate_per_5h }}"
+                data-reset-epoch="{{ '' if user_quota.is_unlimited else user_quota.limit_reset_epoch }}"
+                title="{% if user_quota.is_unlimited %}Paid / exempt tier — unlimited AI search &amp; chat queries{% else %}Free demonstration quota: {{ user_quota.limit_per_5h }} AI search &amp; chat queries per 5 hours{% endif %}"
+              >{% if user_quota.is_unlimited %}Unlimited queries{% else %}{{ user_quota.limit_rate_per_5h }} / {{ user_quota.limit_per_5h }} queries left{% endif %}</span>
+            {% endif %}
             <span>{{ current_user.display_name or current_user.primary_email }}</span>
             <form method="post" action="/logout" style="display:inline;margin:0;">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

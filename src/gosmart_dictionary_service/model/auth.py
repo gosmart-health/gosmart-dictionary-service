@@ -52,11 +52,27 @@ class UserNode(AuditableNode):
     )
     tier: str = Field(
         default="PUBLIC",
-        description="Access tier: PUBLIC | INTERNAL_SERVICE | ADMIN",
+        description="Access tier: PUBLIC | PAID | INTERNAL_SERVICE | ADMIN",
     )
     system_roles: List[str] = Field(
         default_factory=lambda: ["USER"],
         description="Global system roles (e.g. ['USER'], ['PLATFORM_ADMIN'])",
+    )
+    limit_rate_per_5h: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Remaining LLM search/chat query balance in the current 5-hour window "
+            "(None or missing triggers reset and refill)"
+        ),
+    )
+    limit_reset_epoch: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description=(
+            "UTC Unix epoch seconds when limit_rate_per_5h next resets and refills "
+            "(None or missing triggers reset and refill)"
+        ),
     )
     avatar_url: Optional[str] = Field(default=None, description="URL or avatar image endpoint")
 
@@ -199,8 +215,36 @@ class BelongsToRelation(AuditableRelation):
 
 
 # ---------------------------------------------------------------------------
-# REST API Request / Response Schemas for Auth & API Key Management
+# REST API Request / Response Schemas for Auth, Quotas & API Key Management
 # ---------------------------------------------------------------------------
+
+
+class QuotaStatus(BaseModel):
+    """Current 5-hour LLM search/chat quota status for an authenticated user."""
+
+    is_unlimited: bool = Field(
+        default=False,
+        description="True when the user is exempt from the free-tier 5-hour quota (PAID, INTERNAL_SERVICE, or ADMIN)",
+    )
+    limit_per_5h: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Configured 5-hour refill allowance for this user's tier (None when unlimited)",
+    )
+    limit_rate_per_5h: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Remaining LLM search/chat queries in the active 5-hour window (None when unlimited)",
+    )
+    limit_reset_epoch: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="UTC Unix epoch seconds when limit_rate_per_5h next resets and refills",
+    )
+    limit_reset_iso: Optional[str] = Field(
+        default=None,
+        description="ISO-8601 UTC timestamp corresponding to limit_reset_epoch",
+    )
 
 
 class RegisterRequest(BaseModel):
@@ -265,6 +309,9 @@ class UserProfileResponse(BaseModel):
     is_active: bool
     tier: str = "PUBLIC"
     system_roles: List[str] = Field(default_factory=lambda: ["USER"])
+    limit_rate_per_5h: Optional[int] = None
+    limit_reset_epoch: Optional[int] = None
+    quota: Optional[QuotaStatus] = None
 
 
 class TokenResponse(BaseModel):
@@ -318,6 +365,7 @@ __all__ = [
     "UsesAuthenticatorRelation",
     "HasAuthenticatorRelation",
     "BelongsToRelation",
+    "QuotaStatus",
     "RegisterRequest",
     "RegisterResponse",
     "VerifyEmailRequest",

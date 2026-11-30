@@ -1,11 +1,12 @@
-"""Service for managing registrant Users, Identities, Password Credentials, and API Keys in Neo4j."""
+"""Service for managing registrant Users, Identities, Password Credentials, Quotas, and API Keys in Neo4j."""
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from gosmart_dictionary_service.core.config import Settings, get_settings
+from gosmart_dictionary_service.core.config import QUOTA_WINDOW_SECONDS, Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
 from gosmart_dictionary_service.core.security import (
     generate_api_key,
@@ -21,11 +22,15 @@ from gosmart_dictionary_service.model.auth import (
     HasAuthenticatorRelation,
     HasIdentityRelation,
     IdentityNode,
+    QuotaStatus,
     UserNode,
     UsesAuthenticatorRelation,
 )
 
 logger = get_logger("gosmart_ds.user_service")
+
+UNLIMITED_TIERS = frozenset({"PAID", "INTERNAL_SERVICE", "ADMIN"})
+UNLIMITED_ROLES = frozenset({"ADMIN", "PLATFORM_ADMIN"})
 
 
 class EmailAlreadyRegisteredError(ValueError):
@@ -38,6 +43,134 @@ class EmailNotVerifiedError(PermissionError):
 
 class InvalidVerificationTokenError(ValueError):
     """Raised when an email verification token is invalid, already used, or expired."""
+
+
+def _coerce_optional_int(val: Any) -> Optional[int]:
+    """Convert a Neo4j/JSON scalar to a non-negative int, treating None or blank strings as None."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, float):
+        int_val = int(val)
+        return int_val if int_val >= 0 else None
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = int(stripped)
+            return parsed if parsed >= 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def epoch_to_iso_utc(epoch_sec: Optional[int]) -> Optional[str]:
+    """Format UTC Unix epoch seconds as an ISO-8601 string."""
+    if epoch_sec is None:
+        return None
+    return datetime.fromtimestamp(int(epoch_sec), tz=timezone.utc).isoformat()
+
+
+def is_user_exempt_from_quota(user: Optional[Mapping[str, Any]]) -> bool:
+    """Return True when ``user`` belongs to a paid, internal service, or admin tier/role."""
+    if not user:
+        return False
+    tier = str(user.get("tier") or "PUBLIC").strip().upper()
+    if tier in UNLIMITED_TIERS:
+        return True
+    raw_roles = user.get("system_roles") or []
+    roles = {str(r).strip().upper() for r in raw_roles if r}
+    return bool(roles & UNLIMITED_ROLES)
+
+
+def resolve_user_quota_allowance_5h(
+    user: Optional[Mapping[str, Any]],
+    settings: Optional[Settings] = None,
+) -> Optional[int]:
+    """Return the 5-hour query refill allowance for ``user``, or ``None`` if unlimited."""
+    if is_user_exempt_from_quota(user):
+        return None
+    cfg = settings or get_settings()
+    return max(0, int(cfg.LIMIT_PER_5H))
+
+
+def build_quota_status(
+    user: Optional[Mapping[str, Any]],
+    settings: Optional[Settings] = None,
+    *,
+    now_epoch: Optional[int] = None,
+) -> QuotaStatus:
+    """Project a user mapping into a normalized ``QuotaStatus`` (computing effective refill if expired/missing)."""
+    if not user:
+        return QuotaStatus()
+
+    allowance = resolve_user_quota_allowance_5h(user, settings=settings)
+    if allowance is None:
+        return QuotaStatus(is_unlimited=True)
+
+    now_ts = int(now_epoch) if now_epoch is not None else int(datetime.now(timezone.utc).timestamp())
+    rem = _coerce_optional_int(user.get("limit_rate_per_5h"))
+    reset_ep = _coerce_optional_int(user.get("limit_reset_epoch"))
+
+    if rem is None or reset_ep is None or reset_ep <= now_ts:
+        rem = allowance
+        reset_ep = now_ts + QUOTA_WINDOW_SECONDS
+
+    return QuotaStatus(
+        is_unlimited=False,
+        limit_per_5h=allowance,
+        limit_rate_per_5h=max(0, rem),
+        limit_reset_epoch=reset_ep,
+        limit_reset_iso=epoch_to_iso_utc(reset_ep),
+    )
+
+
+def build_rate_limit_headers(quota: Optional[QuotaStatus]) -> Dict[str, str]:
+    """Build standard ``X-RateLimit-*`` HTTP headers for a metered ``QuotaStatus``."""
+    if quota is None or quota.is_unlimited:
+        return {}
+    return {
+        "X-RateLimit-Limit": str(quota.limit_per_5h if quota.limit_per_5h is not None else 0),
+        "X-RateLimit-Remaining": str(quota.limit_rate_per_5h if quota.limit_rate_per_5h is not None else 0),
+        "X-RateLimit-Reset": str(quota.limit_reset_epoch if quota.limit_reset_epoch is not None else 0),
+    }
+
+
+class QuotaExceededError(PermissionError):
+    """Raised when a free-tier user exhausts their 5-hour LLM search/chat query quota."""
+
+    def __init__(self, quota: QuotaStatus, *, now_epoch: Optional[int] = None) -> None:
+        self.quota = quota
+        now_ts = int(now_epoch) if now_epoch is not None else int(datetime.now(timezone.utc).timestamp())
+        reset_ep = int(quota.limit_reset_epoch or (now_ts + QUOTA_WINDOW_SECONDS))
+        self.retry_after_seconds = max(1, reset_ep - now_ts)
+        reset_iso = quota.limit_reset_iso or epoch_to_iso_utc(reset_ep) or ""
+        limit_val = quota.limit_per_5h if quota.limit_per_5h is not None else 0
+        msg = (
+            f"Demonstration search quota reached ({limit_val} AI search/chat queries per 5 hours for free accounts). "
+            f"Your quota will reset at {reset_iso}."
+        )
+        super().__init__(msg)
+
+    def to_error_payload(self) -> Dict[str, Any]:
+        """Structured HTTP 429 JSON error payload including ``limit_reset_epoch`` for local browser formatting."""
+        return {
+            "detail": str(self),
+            "code": "quota_exceeded",
+            "limit_per_5h": self.quota.limit_per_5h,
+            "limit_rate_per_5h": 0,
+            "limit_reset_epoch": self.quota.limit_reset_epoch,
+            "limit_reset_iso": self.quota.limit_reset_iso,
+            "retry_after_seconds": self.retry_after_seconds,
+        }
+
+    def to_headers(self) -> Dict[str, str]:
+        """HTTP 429 response headers combining ``Retry-After`` and ``X-RateLimit-*``."""
+        headers = {"Retry-After": str(self.retry_after_seconds)}
+        headers.update(build_rate_limit_headers(self.quota))
+        return headers
 
 
 def _clean_neo4j_value(val: Any) -> Any:
@@ -71,7 +204,7 @@ def _parse_utc_datetime(val: Any) -> Optional[datetime]:
 
 
 class UserService:
-    """Service for managing Users, Identities, Authenticators, and API Keys in Neo4j."""
+    """Service for managing Users, Identities, Authenticators, Quotas, and API Keys in Neo4j."""
 
     def __init__(
         self,
@@ -113,6 +246,9 @@ class UserService:
 
         raw_token, token_hash = generate_verification_token()
         now_utc = datetime.now(timezone.utc)
+        now_epoch = int(now_utc.timestamp())
+        initial_limit = max(0, int(self.settings.LIMIT_PER_5H))
+        initial_reset_epoch = now_epoch + QUOTA_WINDOW_SECONDS
         expires_at = now_utc + timedelta(hours=self.settings.EMAIL_VERIFICATION_EXPIRE_HOURS)
         pwd_hash = hash_password(password)
 
@@ -127,6 +263,8 @@ class UserService:
             terms_accepted_at=now_utc,
             tier="PUBLIC",
             system_roles=["USER"],
+            limit_rate_per_5h=initial_limit,
+            limit_reset_epoch=initial_reset_epoch,
             test_id=test_id,
             ActedBy=acted_by,
         )
@@ -190,6 +328,8 @@ class UserService:
                       u.terms_accepted_at = datetime($user.terms_accepted_at),
                       u.tier = $user.tier,
                       u.system_roles = $user.system_roles,
+                      u.limit_rate_per_5h = $user.limit_rate_per_5h,
+                      u.limit_reset_epoch = $user.limit_reset_epoch,
                       u.test_id = $user.test_id,
                       u.Action = 'CREATE',
                       u.ActedAt = datetime({timezone: 'UTC'}),
@@ -201,6 +341,8 @@ class UserService:
                       u.verification_token_hash = $user.verification_token_hash,
                       u.verification_expires_at = datetime($user.verification_expires_at),
                       u.terms_accepted_at = datetime($user.terms_accepted_at),
+                      u.limit_rate_per_5h = coalesce(u.limit_rate_per_5h, $user.limit_rate_per_5h),
+                      u.limit_reset_epoch = coalesce(u.limit_reset_epoch, $user.limit_reset_epoch),
                       u.test_id = coalesce($user.test_id, u.test_id),
                       u.Action = 'UPDATE',
                       u.ActedAt = datetime({timezone: 'UTC'}),
@@ -269,6 +411,8 @@ class UserService:
                 "terms_accepted_at": now_utc.isoformat(),
                 "tier": user_node.tier,
                 "system_roles": user_node.system_roles,
+                "limit_rate_per_5h": user_node.limit_rate_per_5h,
+                "limit_reset_epoch": user_node.limit_reset_epoch,
                 "test_id": user_node.test_id,
                 "ActedBy": user_node.ActedBy,
             },
@@ -305,6 +449,186 @@ class UserService:
         user_data = _clean_neo4j_value(records[0].get("user", records[0])) if records else user_node.model_dump()
         logger.info("user_registered_pending_verification", user_id=user_data.get("id"), email=normalized_email)
         return user_data, raw_token
+
+    async def ensure_user_quota_refilled(
+        self,
+        user: Dict[str, Any],
+        *,
+        now_epoch: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Ensure ``limit_rate_per_5h`` and ``limit_reset_epoch`` are initialized and refilled if expired.
+
+        Does NOT decrement the quota. Executes a Neo4j write ONLY when a free-tier user has missing/empty
+        quota fields or an expired 5-hour window; during an active window, zero DB queries are issued.
+        """
+        if not user or not user.get("id"):
+            return user
+
+        allowance = resolve_user_quota_allowance_5h(user, settings=self.settings)
+        if allowance is None:
+            return user
+
+        now_ts = int(now_epoch) if now_epoch is not None else int(datetime.now(timezone.utc).timestamp())
+        rem = _coerce_optional_int(user.get("limit_rate_per_5h"))
+        reset_ep = _coerce_optional_int(user.get("limit_reset_epoch"))
+
+        if rem is not None and reset_ep is not None and reset_ep > now_ts:
+            user["limit_rate_per_5h"] = rem
+            user["limit_reset_epoch"] = reset_ep
+            return user
+
+        next_reset = now_ts + QUOTA_WINDOW_SECONDS
+        refill_query = """
+        MATCH (u:User {id: $user_id})
+        WHERE (u.Action IS NULL OR u.Action <> 'DELETE')
+        WITH u,
+             (
+                 u.limit_rate_per_5h IS NULL
+                 OR toString(u.limit_rate_per_5h) = ''
+                 OR u.limit_reset_epoch IS NULL
+                 OR toString(u.limit_reset_epoch) = ''
+                 OR toInteger(u.limit_reset_epoch) <= $now_epoch
+             ) AS needs_refill
+        FOREACH (_ IN CASE WHEN needs_refill THEN [1] ELSE [] END |
+            SET u.limit_rate_per_5h = $allowance,
+                u.limit_reset_epoch = $next_reset_epoch,
+                u.UpdatedAt = datetime({timezone: 'UTC'})
+        )
+        RETURN u.limit_rate_per_5h AS limit_rate_per_5h,
+               u.limit_reset_epoch AS limit_reset_epoch
+        """
+        records = await self.client.execute_query(
+            refill_query,
+            {
+                "user_id": str(user["id"]),
+                "now_epoch": now_ts,
+                "allowance": allowance,
+                "next_reset_epoch": next_reset,
+            },
+        )
+        if records:
+            row = _clean_neo4j_value(records[0])
+            user["limit_rate_per_5h"] = _coerce_optional_int(row.get("limit_rate_per_5h"))
+            user["limit_reset_epoch"] = _coerce_optional_int(row.get("limit_reset_epoch"))
+        else:
+            user["limit_rate_per_5h"] = allowance
+            user["limit_reset_epoch"] = next_reset
+        return user
+
+    async def consume_search_quota(
+        self,
+        user: Dict[str, Any],
+        *,
+        now_epoch: Optional[int] = None,
+    ) -> QuotaStatus:
+        """Atomically refill (if null/expired) and consume 1 query from ``user``'s 5-hour search/chat quota.
+
+        Raises ``QuotaExceededError`` before any LLM/embedding work when a free-tier user has 0 queries left.
+        """
+        if not user or not user.get("id"):
+            return QuotaStatus()
+
+        if is_user_exempt_from_quota(user):
+            return QuotaStatus(is_unlimited=True)
+
+        now_ts = int(now_epoch) if now_epoch is not None else int(datetime.now(timezone.utc).timestamp())
+        allowance = max(0, int(self.settings.LIMIT_PER_5H))
+        next_reset = now_ts + QUOTA_WINDOW_SECONDS
+
+        consume_query = """
+        MATCH (u:User {id: $user_id})
+        WHERE (u.Action IS NULL OR u.Action <> 'DELETE')
+          AND u.is_active = true
+        WITH u,
+             (
+                 toUpper(coalesce(u.tier, 'PUBLIC')) IN ['PAID', 'INTERNAL_SERVICE', 'ADMIN']
+                 OR any(r IN coalesce(u.system_roles, []) WHERE toUpper(toString(r)) IN ['ADMIN', 'PLATFORM_ADMIN'])
+             ) AS is_exempt,
+             (
+                 u.limit_rate_per_5h IS NULL
+                 OR toString(u.limit_rate_per_5h) = ''
+                 OR u.limit_reset_epoch IS NULL
+                 OR toString(u.limit_reset_epoch) = ''
+                 OR toInteger(u.limit_reset_epoch) <= $now_epoch
+             ) AS needs_refill
+        WITH u, is_exempt,
+             CASE
+               WHEN is_exempt THEN null
+               WHEN needs_refill THEN $allowance
+               ELSE toInteger(u.limit_rate_per_5h)
+             END AS effective_remaining,
+             CASE
+               WHEN is_exempt THEN null
+               WHEN needs_refill THEN $next_reset_epoch
+               ELSE toInteger(u.limit_reset_epoch)
+             END AS effective_reset_epoch
+        WITH u, is_exempt, effective_remaining, effective_reset_epoch,
+             CASE
+               WHEN is_exempt THEN true
+               ELSE effective_remaining > 0
+             END AS allowed,
+             CASE
+               WHEN is_exempt THEN null
+               WHEN effective_remaining > 0 THEN effective_remaining - 1
+               ELSE 0
+             END AS new_remaining
+        FOREACH (_ IN CASE WHEN NOT is_exempt THEN [1] ELSE [] END |
+            SET u.limit_rate_per_5h = new_remaining,
+                u.limit_reset_epoch = effective_reset_epoch,
+                u.UpdatedAt = datetime({timezone: 'UTC'})
+        )
+        RETURN is_exempt,
+               allowed,
+               new_remaining AS limit_rate_per_5h,
+               effective_reset_epoch AS limit_reset_epoch,
+               u.tier AS tier,
+               u.system_roles AS system_roles
+        """
+        records = await self.client.execute_query(
+            consume_query,
+            {
+                "user_id": str(user["id"]),
+                "now_epoch": now_ts,
+                "allowance": allowance,
+                "next_reset_epoch": next_reset,
+            },
+        )
+        if not records:
+            raise PermissionError("Authenticated user account is inactive or no longer exists.")
+
+        row = _clean_neo4j_value(records[0])
+        if row.get("tier"):
+            user["tier"] = row["tier"]
+        if row.get("system_roles") is not None:
+            user["system_roles"] = list(row["system_roles"])
+
+        if bool(row.get("is_exempt")):
+            return QuotaStatus(is_unlimited=True)
+
+        remaining = _coerce_optional_int(row.get("limit_rate_per_5h"))
+        reset_ep = _coerce_optional_int(row.get("limit_reset_epoch")) or next_reset
+        final_remaining = remaining if remaining is not None else 0
+
+        user["limit_rate_per_5h"] = final_remaining
+        user["limit_reset_epoch"] = reset_ep
+
+        quota = QuotaStatus(
+            is_unlimited=False,
+            limit_per_5h=allowance,
+            limit_rate_per_5h=final_remaining,
+            limit_reset_epoch=reset_ep,
+            limit_reset_iso=epoch_to_iso_utc(reset_ep),
+        )
+        if not bool(row.get("allowed")):
+            logger.info(
+                "user_search_quota_exceeded",
+                user_id=user.get("id"),
+                limit_per_5h=allowance,
+                limit_reset_epoch=reset_ep,
+            )
+            raise QuotaExceededError(quota, now_epoch=now_ts)
+
+        return quota
 
     async def verify_email_token(
         self,
@@ -412,6 +736,7 @@ class UserService:
             """
             await self.client.execute_query(update_query, {"auth_id": auth_id})
 
+        user_data = await self.ensure_user_quota_refilled(user_data)
         return user_data
 
     async def create_api_key(
@@ -605,6 +930,7 @@ class UserService:
         if not user_data:
             return None
 
+        user_data = await self.ensure_user_quota_refilled(user_data)
         user_data["api_key_scopes"] = (auth_data or {}).get("scopes", ["*"])
         user_data["api_key_name"] = (auth_data or {}).get("name")
         user_data["api_key_id"] = (auth_data or {}).get("id")
@@ -638,12 +964,71 @@ class UserService:
         return None
 
 
+async def ensure_quota_refilled_for_service(
+    svc: Any,
+    user: Dict[str, Any],
+    *,
+    now_epoch: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Invoke ``svc.ensure_user_quota_refilled`` when available, falling back to in-memory calculation."""
+    refill_fn: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = getattr(svc, "ensure_user_quota_refilled", None)
+    if callable(refill_fn):
+        return await refill_fn(user, now_epoch=now_epoch)
+
+    status_obj = build_quota_status(user, now_epoch=now_epoch)
+    if not status_obj.is_unlimited and status_obj.limit_rate_per_5h is not None:
+        user["limit_rate_per_5h"] = status_obj.limit_rate_per_5h
+        user["limit_reset_epoch"] = status_obj.limit_reset_epoch
+    return user
+
+
+async def consume_quota_for_service(
+    svc: Any,
+    user: Dict[str, Any],
+    *,
+    now_epoch: Optional[int] = None,
+) -> QuotaStatus:
+    """Invoke ``svc.consume_search_quota`` when available, falling back to in-memory evaluation."""
+    consume_fn: Optional[Callable[..., Awaitable[QuotaStatus]]] = getattr(svc, "consume_search_quota", None)
+    if callable(consume_fn):
+        return await consume_fn(user, now_epoch=now_epoch)
+
+    if is_user_exempt_from_quota(user):
+        return QuotaStatus(is_unlimited=True)
+
+    now_ts = int(now_epoch) if now_epoch is not None else int(datetime.now(timezone.utc).timestamp())
+    status_obj = build_quota_status(user, now_epoch=now_ts)
+    rem = status_obj.limit_rate_per_5h or 0
+    reset_ep = status_obj.limit_reset_epoch or (now_ts + QUOTA_WINDOW_SECONDS)
+    if rem <= 0:
+        user["limit_rate_per_5h"] = 0
+        user["limit_reset_epoch"] = reset_ep
+        raise QuotaExceededError(
+            status_obj.model_copy(update={"limit_rate_per_5h": 0, "limit_reset_epoch": reset_ep}),
+            now_epoch=now_ts,
+        )
+    new_rem = rem - 1
+    user["limit_rate_per_5h"] = new_rem
+    user["limit_reset_epoch"] = reset_ep
+    return status_obj.model_copy(update={"limit_rate_per_5h": new_rem, "limit_reset_epoch": reset_ep})
+
+
 user_service = UserService()
 
 __all__ = [
+    "UNLIMITED_ROLES",
+    "UNLIMITED_TIERS",
     "EmailAlreadyRegisteredError",
     "EmailNotVerifiedError",
     "InvalidVerificationTokenError",
+    "QuotaExceededError",
     "UserService",
+    "build_quota_status",
+    "build_rate_limit_headers",
+    "consume_quota_for_service",
+    "ensure_quota_refilled_for_service",
+    "epoch_to_iso_utc",
+    "is_user_exempt_from_quota",
+    "resolve_user_quota_allowance_5h",
     "user_service",
 ]

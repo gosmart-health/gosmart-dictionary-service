@@ -63,6 +63,9 @@ from gosmart_dictionary_service.service.mcp_service import (
     upsert_llm_configuration,
 )
 from gosmart_dictionary_service.service.nlu_service import ClinicalNLUService
+from gosmart_dictionary_service.service.user_service import QuotaExceededError
+from tests.conftest import make_test_settings
+from tests.unit.test_auth_api import InMemoryUserService
 
 EXPECTED_TOOLS = {
     "search_dictionary",
@@ -719,3 +722,117 @@ def test_cli_mcp_subcommand_routes_stdio_logs_to_stderr(monkeypatch: pytest.Monk
     assert exit_code == 0
     setup_log_mock.assert_called_once_with(stream=sys.stderr)
     run_mcp_mock.assert_called_once_with(transport="stdio")
+
+
+def test_mcp_quota_enforced_on_authenticated_search_and_ai_tools_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = make_test_settings(LIMIT_PER_5H=2)
+    user_svc = InMemoryUserService(settings=settings)
+    _set_service_stub(monkeypatch, mcp_service, "user_service", user_svc)
+    monkeypatch.setattr("gosmart_dictionary_service.service.mcp_service.get_settings", lambda: settings)
+
+    concept_hit = _sample_concept_hit()
+    dicom_hit = _sample_dicom_hit()
+    neighborhood = EntityNeighborhood(
+        seed=concept_hit,
+        drilldown_url="/explore?code=233604007",
+    )
+    search_mock = AsyncMock(
+        return_value=SearchResponse(
+            query="acute pneumonia",
+            nlu=NLUParseResult(
+                raw_query="acute pneumonia",
+                normalized_query="acute pneumonia",
+                intent=NLUIntent.SEARCH,
+            ),
+            total_hits=1,
+            hits=[concept_hit],
+            duration_ms=6.5,
+        )
+    )
+    _set_service_stub(
+        monkeypatch,
+        mcp_service,
+        "search_service",
+        SimpleNamespace(
+            search=search_mock,
+            lookup_code=AsyncMock(return_value=concept_hit),
+            lookup_dicom=AsyncMock(return_value=dicom_hit),
+            inspect_entity=AsyncMock(return_value=neighborhood),
+        ),
+    )
+    chat_mock = AsyncMock(
+        return_value=ChatResponse(
+            reply="SNOMED 233604007 represents Pneumonia.",
+            model="gemma4:e2b",
+            provider="ollama",
+            citations=[search_hit_to_citation(concept_hit)],
+            nlu=ChatNLUSummary(intent="search", provider="gosmart-nlu", normalized_query="pneumonia"),
+            search_duration_ms=4.0,
+        )
+    )
+    _set_service_stub(monkeypatch, mcp_service, "chat_service", SimpleNamespace(chat=chat_mock))
+
+    async def _scenario() -> None:
+        # 1. Register + verify a PUBLIC user with 2 queries per 5h
+        reg_user, raw_token = await user_svc.register_user(
+            email="mcp-free@example.org",
+            password="McpQuotaPassword123!",
+            display_name="MCP Free User",
+            terms_accepted=True,
+        )
+        await user_svc.verify_email_token(raw_token)
+        authed = await user_svc.authenticate_local("mcp-free@example.org", "McpQuotaPassword123!")
+        assert authed is not None
+        assert authed["limit_rate_per_5h"] == 2
+
+        # 2. Local STDIO calls (_current_mcp_user is None) are unmetered and omit `quota`
+        stdio_search = await search_dictionary(query="acute pneumonia", session_id="stdio-sess")
+        assert "quota" not in stdio_search
+        stdio_ai = await ask_dictionary_ai(message="Explain pneumonia", session_id="stdio-sess")
+        assert "quota" not in stdio_ai
+        assert user_svc.users_by_id[authed["id"]]["limit_rate_per_5h"] == 2
+
+        # 3. Authenticated remote HTTP/SSE MCP context
+        tok = _current_mcp_user.set(authed)
+        try:
+            # Deterministic lookups & session status do NOT consume quota
+            await lookup_concept(vocabulary="SNOMED", code="233604007")
+            await lookup_dicom(tag_or_keyword="(0018,0050)")
+            await inspect_entity(vocabulary="SNOMED", code="233604007")
+            status_before = await manage_mcp_session(action="status", session_id="http-sess")
+            assert status_before["quota"]["is_unlimited"] is False
+            assert status_before["quota"]["limit_per_5h"] == 2
+            assert status_before["quota"]["remaining"] == 2
+
+            # Metered call #1: search_dictionary -> remaining = 1
+            s_out = await search_dictionary(query="acute pneumonia", session_id="http-sess")
+            assert s_out["quota"]["remaining"] == 1
+            assert s_out["quota"]["limit_per_5h"] == 2
+
+            # Metered call #2: ask_dictionary_ai -> remaining = 0 (only 1 unit despite chat call)
+            ai_out = await ask_dictionary_ai(message="Explain pneumonia", session_id="http-sess")
+            assert ai_out["quota"]["remaining"] == 0
+
+            # Metered call #3: blocked with QuotaExceededError before invoking search/chat
+            calls_before_block = search_mock.await_count
+            chat_calls_before_block = chat_mock.await_count
+            with pytest.raises(QuotaExceededError) as exc_info:
+                await search_dictionary(query="blocked search", session_id="http-sess")
+            assert exc_info.value.quota.limit_rate_per_5h == 0
+            assert exc_info.value.quota.limit_reset_epoch is not None
+            with pytest.raises(QuotaExceededError):
+                await ask_dictionary_ai(message="blocked chat", session_id="http-sess")
+            assert search_mock.await_count == calls_before_block
+            assert chat_mock.await_count == chat_calls_before_block
+
+            # Upgrading user to PAID tier grants unlimited MCP search/AI calls
+            user_svc.users_by_id[authed["id"]]["tier"] = "PAID"
+            authed["tier"] = "PAID"
+            paid_out = await search_dictionary(query="paid query", session_id="http-sess")
+            assert paid_out["quota"] == {"is_unlimited": True}
+        finally:
+            _current_mcp_user.reset(tok)
+
+    asyncio.run(_scenario())

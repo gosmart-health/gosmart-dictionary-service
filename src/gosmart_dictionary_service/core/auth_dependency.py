@@ -11,7 +11,10 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from gosmart_dictionary_service.core.config import get_settings
 from gosmart_dictionary_service.core.logging import bind_log_context, get_logger
 from gosmart_dictionary_service.core.security import decode_token
-from gosmart_dictionary_service.service.user_service import user_service
+from gosmart_dictionary_service.service.user_service import (
+    ensure_quota_refilled_for_service,
+    user_service,
+)
 
 logger = get_logger("gosmart_ds.auth_dep")
 
@@ -72,6 +75,7 @@ async def _authenticate_jwt_token(raw_token: str, *, auth_type: str) -> Dict[str
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    user = await ensure_quota_refilled_for_service(user_service, user)
     user["token_claims"] = payload
     return user
 
@@ -103,6 +107,7 @@ async def get_current_user(
                 detail="Invalid, revoked, or expired API Key",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+        user = await ensure_quota_refilled_for_service(user_service, user)
         request.state.current_user = user
         bind_log_context(user_id=user["id"], auth_type="api_key")
         return user

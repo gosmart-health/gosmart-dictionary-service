@@ -34,6 +34,7 @@ from gosmart_dictionary_service.core.auth_dependency import (
 from gosmart_dictionary_service.core.config import Settings, get_settings
 from gosmart_dictionary_service.core.logging import bind_log_context, get_logger
 from gosmart_dictionary_service.db.neo4j import neo4j_client
+from gosmart_dictionary_service.model.auth import QuotaStatus
 from gosmart_dictionary_service.model.llm_config import (
     DEFAULT_EMBEDDING_CONFIG_TAG,
     DEFAULT_INFERENCE_CONFIG_TAG,
@@ -63,7 +64,13 @@ from gosmart_dictionary_service.service.llm_config_service import (
 from gosmart_dictionary_service.service.nlu_service import ClinicalNLUService
 from gosmart_dictionary_service.service.search_service import search_service
 from gosmart_dictionary_service.service.system_service import normalize_test_id, system_service
-from gosmart_dictionary_service.service.user_service import user_service
+from gosmart_dictionary_service.service.user_service import (
+    QuotaExceededError,
+    build_quota_status,
+    consume_quota_for_service,
+    ensure_quota_refilled_for_service,
+    user_service,
+)
 
 logger = get_logger("gosmart_ds.mcp")
 
@@ -109,6 +116,32 @@ def _require_admin_if_authenticated() -> Optional[Dict[str, Any]]:
     if "PLATFORM_ADMIN" not in roles and "ADMIN" not in roles:
         raise PermissionError("Operation requires PLATFORM_ADMIN or ADMIN system role.")
     return user
+
+
+def _format_mcp_quota(quota: QuotaStatus) -> Dict[str, Any]:
+    """Project ``QuotaStatus`` into a compact MCP metadata dictionary."""
+    if quota.is_unlimited:
+        return {"is_unlimited": True}
+    return {
+        "is_unlimited": False,
+        "limit_per_5h": quota.limit_per_5h,
+        "remaining": quota.limit_rate_per_5h,
+        "reset_epoch": quota.limit_reset_epoch,
+        "reset_iso": quota.limit_reset_iso,
+    }
+
+
+async def _consume_mcp_quota_if_authenticated() -> Optional[Dict[str, Any]]:
+    """Consume 1 search/chat query unit when invoked over authenticated HTTP/SSE transports.
+
+    Local CLI ``STDIO`` invocations (where ``_current_mcp_user`` is ``None``) remain unmetered.
+    Raises ``QuotaExceededError`` when a free-tier user's 5-hour quota is exhausted.
+    """
+    mcp_user = _current_mcp_user.get()
+    if mcp_user is None:
+        return None
+    quota = await consume_quota_for_service(user_service, mcp_user)
+    return _format_mcp_quota(quota)
 
 
 def _parse_response_format(raw_format: Optional[str]) -> ResponseFormat:
@@ -572,6 +605,8 @@ async def search_dictionary(
     fallback_scope: ChatSearchScope = existing_sess.default_scope if existing_sess else "auto"
     resolved_scope = _parse_scope(scope, fallback=fallback_scope)
 
+    quota_meta = await _consume_mcp_quota_if_authenticated()
+
     effective_entity_types = entity_types if entity_types is not None else _scope_to_entity_types(resolved_scope)
     bounded_limit = max(1, min(int(limit), 200))
     bounded_rel_limit = max(1, min(int(related_limit), 100))
@@ -604,6 +639,8 @@ async def search_dictionary(
     payload = resp.to_wire(fmt)
     payload["scope"] = resolved_scope
     payload["session_id"] = resolved_sid
+    if quota_meta is not None:
+        payload["quota"] = quota_meta
     return payload
 
 
@@ -649,6 +686,8 @@ async def ask_dictionary_ai(
     fallback_scope: ChatSearchScope = existing_sess.default_scope if existing_sess else "auto"
     resolved_scope = _parse_scope(scope, fallback=fallback_scope)
 
+    quota_meta = await _consume_mcp_quota_if_authenticated()
+
     prior_history = list(existing_sess.chat_history) if existing_sess else []
     prior_entities = list(existing_sess.recent_entities) if (existing_sess and include_context) else None
     bounded_limit = max(1, min(int(context_limit), 25))
@@ -691,6 +730,8 @@ async def ask_dictionary_ai(
         payload["warnings"] = chat_resp.warnings
     if chat_resp.search_duration_ms is not None:
         payload["search_duration_ms"] = round(chat_resp.search_duration_ms, 2)
+    if quota_meta is not None:
+        payload["quota"] = quota_meta
     return payload
 
 
@@ -1059,9 +1100,15 @@ async def manage_mcp_session(
     if clean_action != "status":
         raise ValueError(f"Unsupported action '{action}'. Expected 'status', 'clear', or 'set_scope'.")
 
+    mcp_user = _current_mcp_user.get()
+    quota_summary = (
+        _format_mcp_quota(build_quota_status(mcp_user, settings=getattr(user_service, "settings", None)))
+        if mcp_user is not None
+        else None
+    )
     sess_opt = mcp_session_store.peek(user_scope, resolved_sid)
     if sess_opt is None:
-        return {
+        result: Dict[str, Any] = {
             "action": "status",
             "active": False,
             "session_id": resolved_sid,
@@ -1070,8 +1117,11 @@ async def manage_mcp_session(
             "message_count": 0,
             "recent_entities": [],
         }
+        if quota_summary is not None:
+            result["quota"] = quota_summary
+        return result
 
-    return {
+    active_result: Dict[str, Any] = {
         "action": "status",
         "active": True,
         "session_id": resolved_sid,
@@ -1090,6 +1140,9 @@ async def manage_mcp_session(
             for item in sess_opt.recent_entities
         ],
     }
+    if quota_summary is not None:
+        active_result["quota"] = quota_summary
+    return active_result
 
 
 @mcp.tool()
@@ -1407,7 +1460,9 @@ class MCPAuthMiddleware:
         # 1. Explicit API Key
         if api_key:
             user = await user_service.authenticate_api_key(api_key)
-            if not user:
+            if user:
+                user = await ensure_quota_refilled_for_service(user_service, user)
+            else:
                 auth_error_detail = "Invalid, revoked, or expired API Key."
 
         # 2. Explicit JWT Bearer / query token
@@ -1428,7 +1483,8 @@ class MCPAuthMiddleware:
         if user is None and transport_sid and not (api_key or jwt_token):
             cached = self._lookup_session(transport_sid)
             if cached is not None:
-                user, cached_group_id = cached
+                cached_user, cached_group_id = cached
+                user = await ensure_quota_refilled_for_service(user_service, cached_user)
                 if not req_group_id:
                     req_group_id = cached_group_id
 
@@ -1599,6 +1655,7 @@ __all__ = [
     "MCPAuthMiddleware",
     "MCPSessionContext",
     "MCPSessionContextStore",
+    "QuotaExceededError",
     "ask_dictionary_ai",
     "build_mcp_transport_security",
     "check_subsumption",

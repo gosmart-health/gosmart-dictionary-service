@@ -108,6 +108,7 @@ Configuration is loaded from `.env` (and environment variables prefixed with `GO
 | `GOSMART_DS_BREVO_SENDER_NAME` | `GoSmart Health Dictionary Service` | Sender display name for Brevo transactional emails |
 | `GOSMART_DS_PUBLIC_BASE_URL` | `http://127.0.0.1:8081` | Public origin URL used to construct `/verify-email?token=...` links |
 | `GOSMART_DS_EMAIL_VERIFICATION_EXPIRE_HOURS` | `24` | Expiration window (hours) for registration verification links |
+| `GOSMART_DS_LIMIT_PER_5H` | `100` | Maximum LLM/embedding-invoking user search & AI chat queries per 5-hour window for free (`PUBLIC`) accounts (`PAID`, `INTERNAL_SERVICE`, and `ADMIN` accounts are exempt) |
 | `GOSMART_DS_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
 | `GOSMART_DS_LOG_FORMAT` | `json` | Console renderer: `json` or `console` |
 | `GOSMART_DS_LOG_DIR` | `./logs` | Rotating log file output directory |
@@ -214,6 +215,10 @@ Interactive Jupyter playgrounds:
   - **Natural-Language & Explorer (`/web`-mirrored)**: `search_dictionary`, `ask_dictionary_ai`, `inspect_entity`
   - **Granular `SearchService` & Ontology**: `lookup_concept`, `lookup_dicom`, `find_related_concepts`, `expand_descendants`, `crosswalk_codes`, `check_subsumption`
   - **Session, Health & Admin `:LLM_Config`**: `manage_mcp_session`, `dictionary_health_check`, `list_llm_configurations`, `get_llm_configuration`, `upsert_llm_configuration` *(admin)*, `delete_llm_configuration` *(admin)*
+- **Demonstration Usage Quota (Free Tier)**:
+  - Free (`PUBLIC`) users receive `GOSMART_DS_LIMIT_PER_5H` (default `100`) LLM/embedding-invoking queries per 5-hour window (`:User.limit_rate_per_5h` remaining balance and `:User.limit_reset_epoch` UTC Unix reset timestamp, refilled automatically on login and authenticated requests).
+  - Only natural-language search and AI chat queries consume 1 unit per user query (`POST /api/v1/chat`, `POST /chat`, `GET /explore?q=...`, and authenticated remote MCP `search_dictionary` / `ask_dictionary_ai`). API key management, deterministic code/tag lookups (`lookup_concept`, `lookup_dicom`), entity drill-downs (`GET /explore?id=...` / `?code=...`, `inspect_entity`), ontology traversals, and local CLI `stdio` MCP sessions are unmetered.
+  - When exhausted, metered endpoints return `HTTP 429 Too Many Requests` (`Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`) and the web portal renders the exact refill time in the user's local browser timezone.
 
 Signed-in users can generate ready-to-use MCP configuration snippets (with target file paths, **Copy JSON**, and **Download JSON**) directly on `/keys#mcp-setup` for **Cursor** (`url` in `mcp.json`), **Claude Code** (`type: "http"` + `url` in `.mcp.json`), **Claude Desktop** (`mcp-remote` in `claude_desktop_config.json`), **Gemini CLI** (`httpUrl` in `settings.json`), and **Antigravity** (`serverUrl` in `mcp_config.json`).
 
@@ -244,13 +249,13 @@ Example MCP client configuration (Streamable HTTP or local `stdio`):
   - Email Verification: <http://127.0.0.1:8081/verify-email>
   - Log In: <http://127.0.0.1:8081/login>
   - API Key Management & MCP Client Setup: <http://127.0.0.1:8081/keys> (includes interactive **Connect an MCP Agent** configurator with target file paths, Copy JSON, and Download JSON for Cursor, Claude Code, Claude Desktop, Gemini CLI, and Antigravity)
-  - Grounded Dictionary AI Chat: <http://127.0.0.1:8081/chat> (unified Clinical + DICOM NLU grounding with scope selector, related-concept toggle, and collapsible tabular FHIR citations)
-  - Ontology & Dictionary Explorer: <http://127.0.0.1:8081/explore> (entity drill-down inspector with FHIR coding macros, categorized relationship tables, and Graph-UI-ready neighborhood JSON)
+  - Grounded Dictionary AI Chat: <http://127.0.0.1:8081/chat> (unified Clinical + DICOM NLU grounding with scope selector, related-concept toggle, collapsible tabular FHIR citations, live remaining query counter, and local-time quota reset banner)
+  - Ontology & Dictionary Explorer: <http://127.0.0.1:8081/explore> (entity drill-down inspector with FHIR coding macros, categorized relationship tables, Graph-UI-ready neighborhood JSON, and unmetered code/neighborhood drill-downs)
 - **REST API & MCP Endpoints**:
   - Interactive API docs: <http://127.0.0.1:8081/docs>
   - Health endpoint: <http://127.0.0.1:8081/api/v1/health>
   - Auth & API Keys: `/api/v1/auth/register`, `/api/v1/auth/verify-email`, `/api/v1/auth/login`, `/api/v1/auth/me`, `/api/v1/auth/keys`
-  - AI Chat: `POST /api/v1/chat` (supports `scope` = `auto` | `clinical` | `dicom`, `include_related`, NLU routing metadata, warnings, and drill-down citations; authenticated via session cookie, JWT Bearer token, or `X-API-Key`)
+  - AI Chat: `POST /api/v1/chat` (supports `scope` = `auto` | `clinical` | `dicom`, `include_related`, NLU routing metadata, warnings, drill-down citations, `quota` metadata, and `X-RateLimit-*` / `429 Retry-After` headers; authenticated via session cookie, JWT Bearer token, or `X-API-Key`)
   - MCP Streamable HTTP: `POST /mcp` (and `/mcp/`)
   - MCP SSE: `GET /mcp-sse/sse` & `POST /mcp-sse/messages/`
 

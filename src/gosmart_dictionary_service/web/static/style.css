@@ -497,6 +497,65 @@ th {
   white-space: nowrap;
 }
 
+.pill-quota {
+  white-space: nowrap;
+  font-family: var(--font-mono), monospace;
+  font-size: 0.75rem;
+}
+
+.quota-notice-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.6rem 0.85rem;
+  margin-bottom: 0.9rem;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.86rem;
+  color: var(--text);
+}
+
+.quota-notice-subtext {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.quota-exceeded-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  line-height: 1.5;
+}
+
+.quota-exceeded-title {
+  font-weight: 700;
+  font-size: 0.98rem;
+}
+
+.quota-reset-highlight {
+  font-family: var(--font-mono), monospace;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.quota-exceeded-hint {
+  font-size: 0.84rem;
+  opacity: 0.92;
+}
+
+.quota-exceeded-hint a {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+.chat-msg-quota-exceeded {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+
 .muted {
   color: var(--text-muted);
   font-size: 0.88rem;

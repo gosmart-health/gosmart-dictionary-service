@@ -1,127 +1,130 @@
-# Implementation Plan: Migrate Neo4j Full-Text & Vector Index Queries to Cypher 25 `SEARCH`
+# Implementation Plan: 5-Hour Per-User LLM Search & Chat Quota (`GOSMART_DS_LIMIT_PER_5H`)
 
 ## Goal
 
-Eliminate Neo4j Cypher 25 deprecation warnings (`gql_status='01N01'`: `db.index.fulltext.queryNodes is deprecated. It is replaced by SEARCH.`) by migrating all full-text and vector index queries in `SearchService` to native Cypher 25 `SEARCH` clauses. Because this is a new service with no external backward-compatibility requirement, all queries will target Cypher 25 directly (Neo4j `2026.09+`) with no legacy Cypher 5 fallback paths.
+Protect demonstration LLM and embedding API capacity by enforcing a configurable 5-hour query quota (`GOSMART_DS_LIMIT_PER_5H`, default `100`) on free-tier (`PUBLIC`) users across LLM-invoking search and AI chat entrypoints, while providing clear UI/API feedback on usage expectations, remaining queries, and exact quota reset time in the user's local browser timezone.
 
 ---
 
-## Root Cause & Audit Findings
+##Confirmed Design Decisions
 
-- **Neo4j Cypher 25 Deprecations:**
-  - `db.index.vector.queryNodes()` was deprecated in Cypher 25 as of **Neo4j 2026.04**.
-  - `db.index.fulltext.queryNodes()` was deprecated in Cypher 25 as of **Neo4j 2026.10** (full-text `SEARCH` was introduced in **Neo4j 2026.09**).
-- **Affected Queries in [`src/gosmart_dictionary_service/service/search_service.py`](./src/gosmart_dictionary_service/service/search_service.py):**
-  1. `_CONCEPT_FULLTEXT_CYPHER` (`concept_fulltext_idx`)
-  2. `_DICOM_ELEMENT_FULLTEXT_CYPHER` (`dicom_element_fulltext_idx`)
-  3. `_DICOM_STRUCTURE_FULLTEXT_CYPHER` (`dicom_structure_fulltext_idx`)
-  4. `_DICOM_VECTOR_SEARCH_CYPHER` (`embedding_vector_idx`)
-- **Post-Filtering Caveat (`FULLTEXT INDEX`):**
-  - Cypher 25 `SEARCH ... IN (FULLTEXT INDEX ... LIMIT $index_limit)` requires a non-null `LIMIT` (`0 <= top_k <= 2147483647`) and does **not** support an in-index `WHERE` subclause.
-  - Any `WHERE` predicates (`$test_id`, `$vocabs`, `$domains`, `$valid_only`, `$standard_only`, `$labels`) execute as post-filters after the index returns `top_k` hits.
-  - Therefore, `$index_limit` must over-fetch relative to the final `$candidate_limit` / `$limit` so restrictive filters (especially vocabulary/domain filters and `test_id`-isolated integration tests running alongside production concepts) are not starved.
-
----
-
-## Proposed Design & Code Changes
-
-### 1. Cypher 25 `SEARCH` Query Migration ([`src/gosmart_dictionary_service/service/search_service.py`](./src/gosmart_dictionary_service/service/search_service.py))
-
-1. **`_CONCEPT_FULLTEXT_CYPHER`**:
-   ```cypher
-   MATCH (c:Concept)
-   SEARCH c IN (
-       FULLTEXT INDEX concept_fulltext_idx
-       FOR $lucene_query
-       LIMIT $index_limit
-   ) SCORE AS score
-   WHERE (($test_id IS NULL AND c.test_id IS NULL) OR ($test_id IS NOT NULL AND c.test_id = $test_id))
-     AND ($vocabs IS NULL OR c.vocabulary_id IN $vocabs)
-     AND ($domains IS NULL OR c.domain_id IN $domains)
-     AND (NOT $valid_only OR c.invalid_reason IS NULL)
-     AND (NOT $standard_only OR c.standard_concept = 'S')
-   RETURN ...
-   ORDER BY lexical_score DESC
-   LIMIT $candidate_limit
-   ```
-
-2. **`_DICOM_ELEMENT_FULLTEXT_CYPHER`**:
-   ```cypher
-   MATCH (e:DicomElement)
-   SEARCH e IN (
-       FULLTEXT INDEX dicom_element_fulltext_idx
-       FOR $lucene_query
-       LIMIT $index_limit
-   ) SCORE AS score
-   WHERE (($test_id IS NULL AND e.test_id IS NULL) OR ($test_id IS NOT NULL AND e.test_id = $test_id))
-     AND (NOT $valid_only OR coalesce(e.is_retired, false) = false)
-   RETURN ...
-   ORDER BY lexical_score DESC
-   LIMIT $limit
-   ```
-
-3. **`_DICOM_STRUCTURE_FULLTEXT_CYPHER`**:
-   ```cypher
-   MATCH (n)
-   SEARCH n IN (
-       FULLTEXT INDEX dicom_structure_fulltext_idx
-       FOR $lucene_query
-       LIMIT $index_limit
-   ) SCORE AS score
-   WHERE (($test_id IS NULL AND n.test_id IS NULL) OR ($test_id IS NOT NULL AND n.test_id = $test_id))
-     AND any(lbl IN labels(n) WHERE lbl IN $labels)
-   RETURN ...
-   ORDER BY lexical_score DESC
-   LIMIT $limit
-   ```
-
-4. **`_DICOM_VECTOR_SEARCH_CYPHER`**:
-   ```cypher
-   MATCH (emb:Embedding)
-   SEARCH emb IN (
-       VECTOR INDEX embedding_vector_idx
-       FOR $query_vec
-       LIMIT $fetch_k
-   ) SCORE AS score
-   WHERE (($test_id IS NULL AND emb.test_id IS NULL) OR ($test_id IS NOT NULL AND emb.test_id = $test_id))
-     AND emb.modelTag = $model_tag
-   MATCH (emb)-[:EMBEDS]->(n)
-   WHERE ...
-   WITH n, max(score) AS vector_score
-   RETURN ...
-   ORDER BY vector_score DESC
-   LIMIT $limit
-   ```
-
-### 2. Over-Fetch Sizing Helper (`_compute_fulltext_index_limit`)
-
-Add a pure helper in [`src/gosmart_dictionary_service/service/search_service.py`](./src/gosmart_dictionary_service/service/search_service.py) to calculate `$index_limit` in a single database round-trip without starving post-filters:
-
-- **Unfiltered clinical / DICOM full-text:** `max(target_limit * 5, 250)`
-- **Filtered (e.g., `vocabs`, `domains`, `standard_only`, or subset of DICOM structure labels):** `max(target_limit * 25, 2500)`
-- **`test_id`-isolated queries (coexisting with full production graphs):** `max(target_limit * 50, 20000)`
-- Bounded by a safe hard cap (e.g., `100_000`) so `LIMIT` always remains a valid non-negative 32-bit integer.
-
-### 3. Tests
-
-- **Unit Tests ([`tests/unit/test_search_service.py`](./tests/unit/test_search_service.py)):**
-  - Verify all 4 index Cypher constants use Cypher 25 `SEARCH ... IN (FULLTEXT INDEX ...)` / `SEARCH ... IN (VECTOR INDEX ...)` and contain no deprecated `CALL db.index.` calls.
-  - Verify `_compute_fulltext_index_limit` scales appropriately across unfiltered, filtered (`vocabs`, `domains`, `standard_only`), and `test_id`-scoped searches, and never exceeds the upper cap.
-  - Verify `SearchService._search_clinical` and `SearchService._search_dicom` pass `index_limit` in query parameters.
-- **Integration Tests ([`tests/integration/test_search_service_neo4j.py`](./tests/integration/test_search_service_neo4j.py)):**
-  - Add a full-text search assertion inside `test_search_service_isolated_graph_operations` (against `test_id`-isolated synthetic concepts) to verify post-filter recall alongside production data.
-  - Capture `neo4j.notifications` logs during live full-text searches and assert no `DEPRECATION` (`01N01`) warnings are emitted.
-
-### 4. Documentation Updates (`AGENTS.md` §1)
-
-- Update [`docs/design_notes/architecture.md`](./docs/design_notes/architecture.md) and [`docs/zensical/docs/architecture.md`](./docs/zensical/docs/architecture.md) to reflect native Cypher 25 `SEARCH` for both full-text and vector indexes (removing the outdated Cypher 5 `CALL db.index.vector.queryNodes(...)` fallback note).
-- Note the Neo4j `2026.09+` / Cypher 25 requirement in [`README.md`](./README.md).
+1. **Quota Fields on `:User` (`UserNode`):**
+   - `limit_rate_per_5h: Optional[int]` — Remaining LLM search/chat query balance in the active 5-hour window (initialized/refilled to `GOSMART_DS_LIMIT_PER_5H` and decremented by `1` per metered user query down to `0`).
+   - `limit_reset_epoch: Optional[int]` — UTC Unix epoch timestamp (in seconds) when the active 5-hour (`18,000s`) window expires and refills.
+   - Missing/`null` values on either field (including pre-existing `:User` nodes in Neo4j) or `now_epoch >= limit_reset_epoch` trigger an automatic reset and full refill.
+2. **Free vs. Paid / Exempt Users:**
+   - Users with `tier == "PUBLIC"` (and without `ADMIN` or `PLATFORM_ADMIN` in `system_roles`) are subject to the 5-hour quota (`GOSMART_DS_LIMIT_PER_5H`).
+   - Users with `tier` in `{"PAID", "INTERNAL_SERVICE", "ADMIN"}` or role in `{"ADMIN", "PLATFORM_ADMIN"}` are currently exempt (`is_unlimited = True`), with tier-allowance resolution isolated in a helper so tier-specific paid quotas can be plugged in cleanly later.
+   - Local CLI `stdio` MCP invocations (where no remote `User` principal is bound) remain unmetered local operator calls.
+3. **Per-User-Query Metering Scope (1 Unit per User Query):**
+   - **Metered (`-1` query):**
+     - `POST /api/v1/chat` (REST & JS web chat)
+     - `POST /chat` (non-JS HTML form fallback for AI chat)
+     - `GET /explore?q=...` (when `q` is non-empty and not an exact `id`/`code` lookup)
+     - Remote HTTP/SSE MCP tools `search_dictionary` and `ask_dictionary_ai`
+   - **Unmetered (`0` queries — refill check only):**
+     - Auth & API key lifecycle (`/login`, `/register`, `/verify-email`, `/keys`, `/api/v1/auth/*`)
+     - Deterministic Neo4j Cypher lookups & ontology traversal (`GET /explore` without `q`, `GET /explore?id=...` / `?code=...` entity drill-downs, MCP `inspect_entity`, `lookup_concept`, `lookup_dicom`, `find_related_concepts`, `expand_descendants`, `crosswalk_codes`, `check_subsumption`, `manage_mcp_session`, `dictionary_health_check`, `*_llm_configuration`)
 
 ---
 
-## Verification Steps (After Approval)
+## Proposed Code Changes
 
-1. `uv run ruff check .`
-2. `uv run ruff format --check .`
-3. `uv run pytest tests/unit -v`
-4. `uv run pytest tests/integration/test_search_service_neo4j.py -v` (verifies live Cypher 25 `SEARCH` execution with zero deprecation warnings when Neo4j is reachable)
+### 1. Configuration ([`src/gosmart_dictionary_service/core/config.py`](./src/gosmart_dictionary_service/core/config.py) & [`.env.example`](./.env.example))
+
+- Add `LIMIT_PER_5H: int = Field(default=100, ge=0, description="Default 5-hour LLM search/chat query quota for free-tier (PUBLIC) users")` to `Settings` (maps to `GOSMART_DS_LIMIT_PER_5H=100`).
+- Define `QUOTA_WINDOW_SECONDS = 5 * 3600` (`18_000` seconds).
+- Document `GOSMART_DS_LIMIT_PER_5H=100` in `.env.example`.
+
+### 2. Models & Wire Schemas ([`src/gosmart_dictionary_service/model/auth.py`](./src/gosmart_dictionary_service/model/auth.py) & [`src/gosmart_dictionary_service/service/chat_service.py`](./src/gosmart_dictionary_service/service/chat_service.py))
+
+- Update `UserNode` (subclass of `AuditableNode`):
+  - Expand `tier` documentation to `PUBLIC | PAID | INTERNAL_SERVICE | ADMIN`.
+  - Add `limit_rate_per_5h: Optional[int] = Field(default=None, ge=0, ...)`
+  - Add `limit_reset_epoch: Optional[int] = Field(default=None, ge=0, ...)`
+- Add `QuotaStatus` Pydantic schema in `model/auth.py`:
+  - `is_unlimited: bool = False`
+  - `limit_per_5h: Optional[int] = None`
+  - `limit_rate_per_5h: Optional[int] = None`
+  - `limit_reset_epoch: Optional[int] = None`
+  - `limit_reset_iso: Optional[str] = None`
+- Extend `UserProfileResponse` (`POST /api/v1/auth/login` & `GET /api/v1/auth/me`) with `limit_rate_per_5h`, `limit_reset_epoch`, and `quota: Optional[QuotaStatus]`.
+- Extend `ChatResponse` with `quota: Optional[QuotaStatus] = None` so the web chat UI updates the remaining query counter immediately after each turn.
+
+### 3. Atomic Quota Refill & Consumption ([`src/gosmart_dictionary_service/service/user_service.py`](./src/gosmart_dictionary_service/service/user_service.py) & [`src/gosmart_dictionary_service/core/auth_dependency.py`](./src/gosmart_dictionary_service/core/auth_dependency.py))
+
+- Add `QuotaExceededError(PermissionError)` carrying `quota: QuotaStatus` and `retry_after_seconds: int`.
+- Add tier policy helpers on `UserService`:
+  - `resolve_tier_allowance_5h(user) -> Optional[int]`: returns `None` for `PAID` / `INTERNAL_SERVICE` / `ADMIN` tiers or `ADMIN` / `PLATFORM_ADMIN` system roles; returns `settings.LIMIT_PER_5H` for `PUBLIC`.
+  - `build_quota_status(user) -> QuotaStatus`.
+- **Refill on Registration, Login & Authenticated Requests (`ensure_user_quota_refilled`):**
+  - On `register_user(...)`: initialize `u.limit_rate_per_5h = settings.LIMIT_PER_5H` and `u.limit_reset_epoch = now_epoch + 18000` on `:User` creation.
+  - On `authenticate_local(...)` (login) and lazy request authentication (`get_current_user` / `MCPAuthMiddleware`): when `resolve_tier_allowance_5h(user) is not None` and (`limit_rate_per_5h is None` or `limit_reset_epoch is None` or `limit_reset_epoch <= now_epoch`), execute an idempotent Neo4j refill `SET u.limit_rate_per_5h = $allowance, u.limit_reset_epoch = $next_reset_epoch, u.UpdatedAt = datetime({timezone: 'UTC'})` without decrementing. During an active non-expired window, zero extra Neo4j queries are executed.
+- **Atomic Refill + Decrement on Metered Search/Chat (`consume_search_quota`):**
+  - For exempt users (`resolve_tier_allowance_5h(user) is None`), return `QuotaStatus(is_unlimited=True)` with zero DB writes.
+  - For metered `PUBLIC` users, execute a **single atomic Neo4j Cypher write** matching `(u:User {id: $user_id})` that:
+    1. Evaluates live `u.tier` / `u.system_roles` on the node (so cached MCP sessions immediately respect tier upgrades),
+    2. Computes `effective_remaining` and `effective_reset_epoch` (resetting to `$allowance` and `$now_epoch + 18000` if either field is `NULL` or `u.limit_reset_epoch <= $now_epoch`),
+    3. Checks `allowed = (effective_remaining > 0)` and sets `u.limit_rate_per_5h = CASE WHEN effective_remaining > 0 THEN effective_remaining - 1 ELSE 0 END` and `u.limit_reset_epoch = effective_reset_epoch`,
+    4. Returns `allowed`, `limit_rate_per_5h`, and `limit_reset_epoch`.
+  - If `allowed` is `False`, raise `QuotaExceededError` **before** invoking NLU LLM synthesis, vector embeddings, or Genkit chat inference.
+
+### 4. REST API, Web Portal & MCP Enforcement
+
+1. **REST Chat Endpoint ([`src/gosmart_dictionary_service/api/v1/endpoints/chat.py`](./src/gosmart_dictionary_service/api/v1/endpoints/chat.py)):**
+   - Call `quota = await user_service.consume_search_quota(current_user)` prior to `chat_service.chat(payload)`.
+   - Attach `quota` to `ChatResponse` and set `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` response headers when metered.
+   - Catch `QuotaExceededError` and return HTTP `429 Too Many Requests` (`JSONResponse`) with `Retry-After` + `X-RateLimit-*` headers and body:
+     ```json
+     {
+       "detail": "Demonstration search limit reached (100 queries per 5 hours). Quota resets at 2026-11-30T21:48:24+00:00.",
+       "code": "quota_exceeded",
+       "limit_per_5h": 100,
+       "limit_rate_per_5h": 0,
+       "limit_reset_epoch": 1796075304,
+       "limit_reset_iso": "2026-11-30T21:48:24+00:00",
+       "retry_after_seconds": 18000
+     }
+     ```
+2. **Web Portal Routes ([`src/gosmart_dictionary_service/web/router.py`](./src/gosmart_dictionary_service/web/router.py)):**
+   - Inject `user_quota` (`QuotaStatus`) into `_render(...)` template context for all authenticated pages.
+   - Gate `POST /chat` (HTML fallback) and `GET /explore?q=...` (only when `has_search` and `not has_lookup`) with `await user_service.consume_search_quota(current_user)`, updating `current_user` in place so rendered badges show the post-query count.
+   - On `QuotaExceededError`, return HTTP `429` with `Retry-After` header and `quota_exceeded` context (`limit_per_5h`, `limit_reset_epoch`, `limit_reset_iso`) without calling `chat_service` or `search_service`.
+3. **MCP Tools ([`src/gosmart_dictionary_service/service/mcp_service.py`](./src/gosmart_dictionary_service/service/mcp_service.py)):**
+   - In `search_dictionary` and `ask_dictionary_ai`, when `_current_mcp_user.get()` is set, call `await user_service.consume_search_quota(mcp_user)` prior to search/chat execution and include compact `quota` metadata in the tool payload.
+   - Surface current user quota status in `manage_mcp_session(action="status")` when authenticated over HTTP/SSE.
+
+### 5. Frontend Feedback, Local Browser Reset Time & Remaining Query Counter
+
+- **Navbar Remaining Counter ([`src/gosmart_dictionary_service/web/templates/base.html`](./src/gosmart_dictionary_service/web/templates/base.html)):**
+  - Add `#nav-quota-badge` next to the signed-in user showing `{{ user_quota.limit_rate_per_5h }} / {{ user_quota.limit_per_5h }} queries left` (with normal / amber low-quota / red exhausted styling, or `Unlimited` for paid/admin tiers).
+- **Expectation & Reset Strip + Exhausted Alert ([`chat.html`](./src/gosmart_dictionary_service/web/templates/chat.html), [`explore.html`](./src/gosmart_dictionary_service/web/templates/explore.html), [`keys.html`](./src/gosmart_dictionary_service/web/templates/keys.html), [`style.css`](./src/gosmart_dictionary_service/web/static/style.css)):**
+  - Display a concise usage-expectation bar on `/chat` and `/explore` explaining the 5-hour free demonstration allowance (`N of 100 AI search/chat queries left · resets at <local time>`), noting that exact code drill-downs and API key management do not consume quota.
+  - Render a prominent quota-exceeded banner containing `<time data-local-epoch="{{ quota_exceeded.limit_reset_epoch }}">{{ quota_exceeded.limit_reset_iso }}</time>` whenever the limit is hit.
+- **Browser Local Time Formatting & Live Updates ([`src/gosmart_dictionary_service/web/static/portal.js`](./src/gosmart_dictionary_service/web/static/portal.js)):**
+  - Add `formatEpochLocalTime(epochSec)` using `Intl.DateTimeFormat` (`dateStyle` / `timeStyle` + `timeZoneName: "short"`) against the browser's system clock and timezone, hydrating all `[data-local-epoch]` elements on load.
+  - Update `initChatForm()` to live-sync `#nav-quota-badge` and `#page-quota-bar` from `res.data.quota` on `200 OK`, and on `429` (`code === "quota_exceeded"`) display a clear message with the user's exact local browser reset time.
+
+---
+
+## Testing & Documentation Plan
+
+1. **Unit Tests:**
+   - [`tests/unit/test_auth_api.py`](./tests/unit/test_auth_api.py): Test `UserService` quota initialization, refill when `limit_rate_per_5h` or `limit_reset_epoch` is `None`/expired, atomic decrement down to `0`, `429` + `Retry-After` + `limit_reset_epoch` on `POST /api/v1/chat`, API key creation/listing not decrementing quota, and `PAID` / `INTERNAL_SERVICE` / `ADMIN` exemption.
+   - [`tests/unit/test_web_portal.py`](./tests/unit/test_web_portal.py): Test navbar & page "queries left" counter rendering, `GET /explore?q=...` decrementing quota vs. `GET /explore?id=...` drill-down not decrementing quota, `429` HTML banner with `data-local-epoch` on `/explore` and `/chat`, and login refill.
+   - [`tests/unit/test_mcp_service.py`](./tests/unit/test_mcp_service.py): Test HTTP-authenticated `search_dictionary` and `ask_dictionary_ai` consuming quota and raising `QuotaExceededError` at `0`, while `lookup_concept` / `inspect_entity` / `stdio` calls remain unmetered.
+2. **Neo4j Integration Tests ([`tests/integration/test_auth_web_neo4j.py`](./tests/integration/test_auth_web_neo4j.py)):**
+   - Using pre-test cleanup only (`test_id` policy per `AGENTS.md` §3–4), verify `:User` persistence of `limit_rate_per_5h` and `limit_reset_epoch`, missing-field backfill, atomic decrement to `0` (`QuotaExceededError`), and automatic refill once `now_epoch >= limit_reset_epoch`.
+3. **Documentation Updates (`AGENTS.md` §1):**
+   - Document `GOSMART_DS_LIMIT_PER_5H`, `:User` quota properties (`limit_rate_per_5h`, `limit_reset_epoch`), HTTP `429` contract, and metered vs. unmetered operations in [`README.md`](./README.md), [`docs/design_notes/architecture.md`](./docs/design_notes/architecture.md), and [`docs/zensical/docs/architecture.md`](./docs/zensical/docs/architecture.md).
+
+---
+
+## Verification Gate (Post-Approval)
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest tests/unit -v
+uv run pytest tests/integration/test_auth_web_neo4j.py -v
+```
