@@ -63,6 +63,7 @@ Configuration is loaded from `.env` (and environment variables prefixed with
 | `GOSMART_DS_BREVO_SENDER_NAME` | `GoSmart Health Dictionary Service` | Sender display name for Brevo transactional emails |
 | `GOSMART_DS_PUBLIC_BASE_URL` | `http://127.0.0.1:8081` | Public origin URL used to construct `/verify-email?token=...` links |
 | `GOSMART_DS_EMAIL_VERIFICATION_EXPIRE_HOURS` | `24` | Expiration window (hours) for registration verification links |
+| `GOSMART_DS_LIMIT_PER_5H` | `100` | Maximum LLM/embedding-invoking user search & AI chat queries per 5-hour window for free (`PUBLIC`) accounts (`PAID`, `INTERNAL_SERVICE`, and `ADMIN` accounts are exempt) |
 | `GOSMART_DS_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
 | `GOSMART_DS_LOG_FORMAT` | `json` | Console renderer: `json` or `console` |
 | `GOSMART_DS_LOG_DIR` | `./logs` | Rotating log file output directory |
@@ -93,13 +94,13 @@ uv run gosmart-ds mcp --transport streamable-http --host 127.0.0.1 --port 8082
   - Email Verification: <http://127.0.0.1:8081/verify-email>
   - Log In: <http://127.0.0.1:8081/login>
   - API Key Management & MCP Client Setup: <http://127.0.0.1:8081/keys> (interactive **Connect an MCP Agent** configurator providing target config paths, **Copy JSON**, **Download JSON**, and short instructions for **Cursor**, **Claude Code**, **Claude Desktop**, **Gemini CLI**, and **Antigravity**)
-  - Grounded Dictionary AI Chat: <http://127.0.0.1:8081/chat> (unified Clinical + DICOM NLU grounding with scope selector, related-concept toggle, and collapsible tabular FHIR citations)
-  - Ontology & Dictionary Explorer: <http://127.0.0.1:8081/explore> (entity drill-down inspector with FHIR coding macros, categorized relationship tables, and Graph-UI-ready neighborhood JSON)
+  - Grounded Dictionary AI Chat: <http://127.0.0.1:8081/chat> (unified Clinical + DICOM NLU grounding with scope selector, related-concept toggle, collapsible tabular FHIR citations, live remaining query counter, and local-time quota reset banner)
+  - Ontology & Dictionary Explorer: <http://127.0.0.1:8081/explore> (entity drill-down inspector with FHIR coding macros, categorized relationship tables, Graph-UI-ready neighborhood JSON, and unmetered code/neighborhood drill-downs)
 - **REST API & Docs**:
   - Interactive API docs: <http://127.0.0.1:8081/docs>
   - Health endpoint: <http://127.0.0.1:8081/api/v1/health>
   - Auth & API Keys: `/api/v1/auth/register`, `/api/v1/auth/verify-email`, `/api/v1/auth/login`, `/api/v1/auth/me`, `/api/v1/auth/keys`
-  - AI Chat: `POST /api/v1/chat` (supports `scope` = `auto` | `clinical` | `dicom`, `include_related`, NLU routing metadata, warnings, and drill-down citations; authenticated via session cookie, JWT Bearer token, or `X-API-Key`)
+  - AI Chat: `POST /api/v1/chat` (supports `scope` = `auto` | `clinical` | `dicom`, `include_related`, NLU routing metadata, warnings, drill-down citations, `quota` metadata, and `X-RateLimit-*` / `429 Retry-After` headers; authenticated via session cookie, JWT Bearer token, or `X-API-Key`)
 - **MCP Server Transports & Interactive Sessions**:
   - Streamable HTTP: `http://127.0.0.1:8081/mcp` (serves both `/mcp` and `/mcp/` directly without `307` redirects)
   - SSE: `http://127.0.0.1:8081/mcp-sse`

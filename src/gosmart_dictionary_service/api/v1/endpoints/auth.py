@@ -31,6 +31,8 @@ from gosmart_dictionary_service.service.user_service import (
     EmailAlreadyRegisteredError,
     EmailNotVerifiedError,
     InvalidVerificationTokenError,
+    build_quota_status,
+    ensure_quota_refilled_for_service,
     user_service,
 )
 
@@ -38,6 +40,7 @@ router = APIRouter(prefix="/auth", tags=["Auth & API Keys"])
 
 
 def _to_user_profile(user: Dict[str, Any]) -> UserProfileResponse:
+    quota = build_quota_status(user, settings=get_settings())
     return UserProfileResponse(
         id=str(user["id"]),
         email=str(user.get("primary_email", "")),
@@ -46,6 +49,9 @@ def _to_user_profile(user: Dict[str, Any]) -> UserProfileResponse:
         is_active=bool(user.get("is_active", True)),
         tier=str(user.get("tier") or "PUBLIC"),
         system_roles=list(user.get("system_roles") or ["USER"]),
+        limit_rate_per_5h=quota.limit_rate_per_5h,
+        limit_reset_epoch=quota.limit_reset_epoch,
+        quota=quota,
     )
 
 
@@ -134,6 +140,7 @@ async def login(payload: LoginRequest) -> TokenResponse:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    user = await ensure_quota_refilled_for_service(user_service, user)
     settings = get_settings()
     token = create_access_token(
         {

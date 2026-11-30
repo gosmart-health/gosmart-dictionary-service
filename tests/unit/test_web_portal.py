@@ -46,6 +46,8 @@ class _PortalStubSearchService:
     def __init__(self, neighborhood: EntityNeighborhood, search_resp: SearchResponse) -> None:
         self._neighborhood = neighborhood
         self._search_resp = search_resp
+        self.search_calls = 0
+        self.inspect_calls = 0
 
     async def inspect_entity(
         self,
@@ -54,11 +56,13 @@ class _PortalStubSearchService:
         code: Optional[str] = None,
         **_kwargs: Any,
     ) -> Optional[EntityNeighborhood]:
+        self.inspect_calls += 1
         if node_id == "missing-id" or code == "MISSING":
             return None
         return self._neighborhood
 
     async def search(self, *_args: Any, **_kwargs: Any) -> SearchResponse:
+        self.search_calls += 1
         return self._search_resp
 
 
@@ -769,3 +773,110 @@ def test_dark_mode_theme_markup_css_tokens_and_toggle_script(
     assert js.status_code == 200
     assert "initThemeToggle" in js.text
     assert "gosmart_ds_theme" in js.text
+
+
+def test_web_portal_quota_badge_local_time_attributes_and_429_banners(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_services(monkeypatch, dev_mode=True, limit_per_5h=1)
+
+    seed_hit = SearchHit(
+        id="uuid-loinc-87279-6",
+        entity_type=SearchEntityType.CONCEPT,
+        score=1.0,
+        match_sources=[MatchSource.EXACT_CODE],
+        coding=FHIRCoding(system="http://loinc.org", code="87279-6", display="CT Chest for screening"),
+        macro="http://loinc.org|87279-6|CT Chest for screening",
+        properties={"vocabulary": "LOINC", "domain": "Measurement", "standard": "S"},
+    )
+    neighborhood = EntityNeighborhood(
+        seed=seed_hit,
+        drilldown_url="/explore?id=uuid-loinc-87279-6&entity_type=Concept&vocab=LOINC&code=87279-6",
+        nodes=[],
+        edges=[],
+    )
+    search_resp = SearchResponse(
+        query="chest CT",
+        nlu=NLUParseResult(raw_query="chest CT", normalized_query="chest CT", intent=NLUIntent.SEARCH),
+        total_hits=1,
+        hits=[seed_hit],
+        duration_ms=5.2,
+    )
+    stub_search = _PortalStubSearchService(neighborhood, search_resp)
+    monkeypatch.setattr("gosmart_dictionary_service.web.router.search_service", stub_search)
+
+    # Register, verify, and log in
+    reg_csrf = _extract_csrf(client.get("/register").text)
+    reg_ok = client.post(
+        "/register",
+        data={
+            "email": "portal-quota@example.org",
+            "display_name": "Portal Quota User",
+            "password": "StrongPassword123!",
+            "password_confirm": "StrongPassword123!",
+            "terms_accepted": "on",
+            "csrf_token": reg_csrf,
+        },
+    )
+    verify_match = re.search(r"/verify-email\?token=([A-Za-z0-9_\-]+)", reg_ok.text)
+    assert verify_match is not None
+    client.get(verify_match.group(0))
+    login_csrf = _extract_csrf(client.get("/login").text)
+    client.post(
+        "/login",
+        data={
+            "email": "portal-quota@example.org",
+            "password": "StrongPassword123!",
+            "next_url": "/explore",
+            "csrf_token": login_csrf,
+        },
+        follow_redirects=False,
+    )
+
+    # 1. Exact entity drill-down (/explore?id=...) is UNMETERED -> 1 / 1 queries left
+    drilldown_ok = client.get("/explore?id=uuid-loinc-87279-6&vocab=LOINC&code=87279-6")
+    assert drilldown_ok.status_code == 200
+    assert 'id="nav-quota-badge"' in drilldown_ok.text
+    assert "1 / 1 queries left" in drilldown_ok.text
+    assert "data-local-epoch=" in drilldown_ok.text
+    assert stub_search.inspect_calls == 1
+    assert stub_search.search_calls == 0
+
+    # 2. Natural-language search (/explore?q=...) consumes 1 query -> 0 / 1 queries left
+    s1 = client.get("/explore?q=chest+CT")
+    assert s1.status_code == 200
+    assert "0 / 1 queries left" in s1.text
+    assert s1.headers["X-RateLimit-Remaining"] == "0"
+    assert stub_search.search_calls == 1
+
+    # 3. Next /explore?q=... returns HTTP 429 with #quota-exceeded-banner & data-local-epoch (search not called)
+    s2 = client.get("/explore?q=acute+pneumonia")
+    assert s2.status_code == 429
+    assert 'id="quota-exceeded-banner"' in s2.text
+    assert 'id="quota-exceeded-reset-time"' in s2.text
+    assert "data-local-epoch=" in s2.text
+    assert "Retry-After" in s2.headers
+    assert stub_search.search_calls == 1  # Unchanged!
+
+    # 4. Non-JS POST /chat fallback also returns HTTP 429 with #quota-exceeded-banner
+    chat_csrf = _extract_csrf(client.get("/chat").text)
+    chat_blocked = client.post(
+        "/chat",
+        data={"message": "Should be rate limited", "include_context": "on", "csrf_token": chat_csrf},
+    )
+    assert chat_blocked.status_code == 429
+    assert 'id="quota-exceeded-banner"' in chat_blocked.text
+    assert "5-Hour Demonstration Search Quota Reached" in chat_blocked.text
+
+    # 5. Deterministic drill-down STILL works (200 OK) even while search quota is exhausted!
+    still_works = client.get("/explore?id=uuid-loinc-87279-6&vocab=LOINC&code=87279-6")
+    assert still_works.status_code == 200
+    assert "CT Chest for screening" in still_works.text
+
+    # 6. Verify portal.js exposes local-time formatting & 429 banner helpers
+    js = client.get("/static/portal.js")
+    assert js.status_code == 200
+    assert "formatEpochToLocalTime" in js.text
+    assert "showQuotaExceededBanner" in js.text
+    assert "hydrateAllLocalTimestamps" in js.text

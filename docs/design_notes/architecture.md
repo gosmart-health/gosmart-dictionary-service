@@ -173,8 +173,8 @@ Because `gosmart-dictionary-service` contains no PHI, it operates as a **rate-li
    - Upon email confirmation (`email_verified=True`), the registrant can log in with email + password to generate, inspect, rotate, or revoke their API keys (and use Brevo for password-reset emails).
 3. **Lightweight Header API Key (`X-API-Key`) & Tiered Quotas**
    - API keys (`gs_dict_<prefix>_<secret>`, stored as a SHA-256 hash on `:ApiKey` nodes linked via `(:User)-[:HAS_API_KEY]->(:ApiKey)`) are passed in the `X-API-Key` request header on REST (`/api/v1/...`) and remote MCP (`StreamableHTTP` `/mcp` and `SSE` `/mcp-sse`) requests.
-   - **Public Registrant Tier:** Generous sliding-window quota for deterministic graph/lexical lookups and a stricter token-bucket quota for vector/Genkit-assisted natural-language resolution (`POST .../resolve`), returning standard `429 Too Many Requests` (`Retry-After` / `X-RateLimit-*`) headers when exceeded.
-   - **Trusted Platform Tier (`gosmart-graphite`):** Sibling services use an `INTERNAL_SERVICE` tier key with elevated/unmetered throughput.
+   - **Public Registrant Tier (`PUBLIC`):** Enforces a 5-hour (`18,000s`) demonstration usage quota configured by `GOSMART_DS_LIMIT_PER_5H` (default `100` queries per 5 hours), persisted atomically on `:User` (`limit_rate_per_5h` remaining balance and `limit_reset_epoch` UTC Unix reset timestamp, refilled on login and authenticated requests when missing or expired). Each LLM/embedding-invoking user query (`POST /api/v1/chat`, `POST /chat`, `GET /explore?q=...`, and authenticated remote MCP `search_dictionary` / `ask_dictionary_ai`) consumes `1` query unit, whereas API key management, deterministic code/tag lookups, entity drill-downs, and ontology traversals remain unmetered. Exhausted quotas return `HTTP 429 Too Many Requests` with `Retry-After` and `X-RateLimit-*` headers plus structured `limit_reset_epoch` / `limit_reset_iso` metadata rendered in the user's local browser timezone.
+   - **Paid, Admin & Trusted Platform Tiers (`PAID`, `ADMIN`, `INTERNAL_SERVICE`):** Exempt from the free-tier 5-hour search cap (`is_unlimited = True`), providing unmetered throughput for paid accounts, administrators, and sibling `gosmart-graphite` services.
 
 ---
 
@@ -212,7 +212,7 @@ Because `gosmart-dictionary-service` contains no PHI, it operates as a **rate-li
 
 #### C. Registrant & System Configuration Subgraph
 
-- **`(:User)`**: `id` (UUIDv5 from normalized `email`), `email`, `display_name`, `password_hash` (Argon2id), `email_verified` (`bool`), `verification_token_hash`, `verification_expires_at`, `is_active` (`bool`), `tier` (`"PUBLIC"`, `"INTERNAL_SERVICE"`, `"ADMIN"`), `terms_accepted_at`.
+- **`(:User)`**: `id` (UUIDv5 from normalized `primary_email`), `primary_email`, `display_name`, `is_active` (`bool`), `email_verified` (`bool`), `limit_rate_per_5h` (`Optional[int]` — remaining 5-hour search/chat query balance), `limit_reset_epoch` (`Optional[int]` — UTC Unix epoch timestamp when the 5-hour window refills), linked to `(:AuthCredential)` (`password_hash`, `verification_token_hash`, `verification_expires_at`, `terms_accepted_at`) and group/tier roles (`"PUBLIC"`, `"PAID"`, `"INTERNAL_SERVICE"`, `"ADMIN"`).
 - **`(:ApiKey)`**: `id` (UUIDv5), `prefix` (`"gs_dict_..."`), `key_hash` (SHA-256), `name`, `tier`, `rate_limit_rpm`, `resolve_limit_rpm`, `last_used_at`, `expires_at`, `is_revoked` (`bool`), linked via `(:User)-[:HAS_API_KEY]->(:ApiKey)`.
 - **`(:LLM_Config)`**: System-level LLM and embedding provider configuration (`tag`, `provider`, `model`, `url`, `dimensions`, `dimensions_truncated`, `api_key`, `location`).
 
@@ -381,7 +381,7 @@ To guarantee **zero hallucinated codes** while aiding cross-domain discovery acr
 
 #### Grounded Dictionary AI Chat API (`/api/v1/chat`)
 
-- `POST /api/v1/chat` — Natural-language clinical terminology and DICOM assistant backed by `DictionaryChatService` (`scope="auto" | "clinical" | "dicom"`, `include_related`, NLU routing metadata, warnings, and drill-down FHIR citations; authenticated via session cookie, JWT Bearer token, or `X-API-Key`).
+- `POST /api/v1/chat` — Natural-language clinical terminology and DICOM assistant backed by `DictionaryChatService` (`scope="auto" | "clinical" | "dicom"`, `include_related`, NLU routing metadata, warnings, drill-down FHIR citations, and `quota` status; authenticated via session cookie, JWT Bearer token, or `X-API-Key`; metered at `1` query per request for `PUBLIC` tier with `X-RateLimit-*` and `429 Retry-After` headers).
 
 #### Terminology Dictionary API (`/api/v1/dictionary` — requires `X-API-Key`)
 

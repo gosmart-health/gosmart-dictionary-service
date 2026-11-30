@@ -10,6 +10,23 @@
     API keys authenticate programmatic REST and MCP requests using the <code class="mono">X-API-Key</code> header.
   </p>
 
+  {% if user_quota and not user_quota.is_unlimited %}
+    <div id="page-quota-bar" class="quota-notice-bar" role="status">
+      <div>
+        <strong>Free Demonstration Quota:</strong>
+        <strong id="page-quota-remaining" class="mono">{{ user_quota.limit_rate_per_5h }}</strong> /
+        <span id="page-quota-limit" class="mono">{{ user_quota.limit_per_5h }}</span>
+        AI search &amp; chat queries left per 5 hours
+        {% if user_quota.limit_reset_epoch %}
+          · Refills <time id="page-quota-reset-time" data-local-epoch="{{ user_quota.limit_reset_epoch }}">{{ user_quota.limit_reset_iso }}</time>
+        {% endif %}
+      </div>
+      <div class="quota-notice-subtext">
+        Creating/managing API keys and calling deterministic MCP lookup tools (<code class="mono">lookup_concept</code>, <code class="mono">lookup_dicom</code>, <code class="mono">inspect_entity</code>) do not consume quota.
+      </div>
+    </div>
+  {% endif %}
+
   {% if notice %}
     <div class="alert alert-success" role="status">{{ notice }}</div>
   {% endif %}

@@ -44,6 +44,11 @@ from gosmart_dictionary_service.service.user_service import (
     EmailAlreadyRegisteredError,
     EmailNotVerifiedError,
     InvalidVerificationTokenError,
+    QuotaExceededError,
+    build_quota_status,
+    build_rate_limit_headers,
+    consume_quota_for_service,
+    ensure_quota_refilled_for_service,
     user_service,
 )
 
@@ -395,15 +400,19 @@ def _render(
     *,
     current_user: Optional[Dict[str, Any]] = None,
     status_code: int = status.HTTP_200_OK,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Response:
     settings = get_settings()
     csrf_token = _get_or_create_csrf_token(request)
+    user_quota = build_quota_status(current_user, settings=settings) if current_user else None
     merged: Dict[str, Any] = {
         "app_name": settings.APP_NAME,
         "app_version": settings.APP_VERSION,
         "api_v1_prefix": settings.API_V1_PREFIX,
         "dev_mode": settings.DEV_MODE,
         "current_user": current_user,
+        "user_quota": user_quota,
+        "quota_exceeded": None,
         "csrf_token": csrf_token,
         "active_page": "",
         **context,
@@ -415,6 +424,9 @@ def _render(
         status_code=status_code,
     )
     _set_csrf_cookie(response, csrf_token)
+    if extra_headers:
+        for header_name, header_val in extra_headers.items():
+            response.headers[header_name] = header_val
     return response
 
 
@@ -840,6 +852,7 @@ async def login_submit(
         ctx["error"] = "Invalid email or password."
         return _render(request, "login.html", ctx, status_code=status.HTTP_401_UNAUTHORIZED)
 
+    user = await ensure_quota_refilled_for_service(user_service, user)
     settings = get_settings()
     access_token = create_access_token(
         {
@@ -1124,6 +1137,8 @@ async def chat_submit(
 
     messages: List[Dict[str, Any]] = []
     error: Optional[str] = None
+    quota_exceeded: Optional[Dict[str, Any]] = None
+    extra_headers: Optional[Dict[str, str]] = None
     status_code = status.HTTP_200_OK
 
     csrf_err = _validate_csrf_or_error(request, csrf_token)
@@ -1136,6 +1151,8 @@ async def chat_submit(
     else:
         messages.append({"role": "user", "content": message.strip(), "citations": []})
         try:
+            quota = await consume_quota_for_service(user_service, current_user)
+            extra_headers = build_rate_limit_headers(quota)
             chat_resp = await chat_service.chat(
                 ChatRequest(
                     message=message.strip(),
@@ -1155,6 +1172,11 @@ async def chat_submit(
                     "meta": f"{chat_resp.provider}/{chat_resp.model}",
                 }
             )
+        except QuotaExceededError as exc:
+            quota_exceeded = exc.to_error_payload()
+            error = str(exc)
+            extra_headers = exc.to_headers()
+            status_code = status.HTTP_429_TOO_MANY_REQUESTS
         except ChatProviderError as exc:
             error = str(exc)
             status_code = status.HTTP_502_BAD_GATEWAY
@@ -1171,10 +1193,12 @@ async def chat_submit(
             "include_context_checked": use_ctx,
             "include_related_checked": use_related,
             "messages": messages,
+            "quota_exceeded": quota_exceeded,
             "error": error,
         },
         current_user=current_user,
         status_code=status_code,
+        extra_headers=extra_headers,
     )
 
 
@@ -1209,6 +1233,8 @@ async def explore_page(
     search_hits: List[Dict[str, Any]] = []
     search_nlu: Optional[Dict[str, Any]] = None
     warnings: List[str] = []
+    quota_exceeded: Optional[Dict[str, Any]] = None
+    extra_headers: Optional[Dict[str, str]] = None
     error: Optional[str] = None
     status_code = status.HTTP_200_OK
 
@@ -1249,6 +1275,8 @@ async def explore_page(
             ["clinical"] if resolved_scope == "clinical" else (["dicom"] if resolved_scope == "dicom" else None)
         )
         try:
+            quota = await consume_quota_for_service(user_service, current_user)
+            extra_headers = build_rate_limit_headers(quota)
             resp = await search_service.search(
                 q.strip(),  # type: ignore[union-attr]
                 entity_types=entity_filter,
@@ -1262,6 +1290,11 @@ async def explore_page(
                 "duration_ms": resp.duration_ms,
             }
             warnings = list(resp.warnings)
+        except QuotaExceededError as exc:
+            quota_exceeded = exc.to_error_payload()
+            error = str(exc)
+            extra_headers = exc.to_headers()
+            status_code = status.HTTP_429_TOO_MANY_REQUESTS
         except Exception as exc:
             error = f"Dictionary search failed: {exc}"
             status_code = status.HTTP_503_SERVICE_UNAVAILABLE
@@ -1285,8 +1318,10 @@ async def explore_page(
             "search_hits": search_hits,
             "search_nlu": search_nlu,
             "warnings": warnings,
+            "quota_exceeded": quota_exceeded,
             "error": error,
         },
         current_user=current_user,
         status_code=status_code,
+        extra_headers=extra_headers,
     )

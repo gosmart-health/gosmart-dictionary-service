@@ -10,6 +10,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _ROOT_ENV_FILE = PROJECT_ROOT / ".env"
 _TESTS_ENV_FILE = PROJECT_ROOT / "tests" / ".env"
 
+QUOTA_WINDOW_SECONDS: int = 5 * 3600
+
 
 def _resolve_env_files() -> tuple[Path, ...]:
     """Resolve .env files: project-root .env first, then tests/.env during pytest runs."""
@@ -244,7 +246,12 @@ class Settings(BaseSettings):
         ),
     )
 
-    # Authentication & JWT Security Settings
+    # Authentication, JWT Security & Search Rate-Limit Quota Settings
+    LIMIT_PER_5H: int = Field(
+        default=100,
+        ge=0,
+        description="Default 5-hour LLM search/chat query quota for free-tier (PUBLIC) users (default: 100)",
+    )
     JWT_SECRET_KEY: SecretStr = Field(
         default=SecretStr("gosmart-ds-dev-jwt-secret-key-change-in-production-min32chars"),
         description="Secret key for signing and verifying JWT tokens",

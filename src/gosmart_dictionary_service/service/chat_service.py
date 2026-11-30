@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from gosmart_dictionary_service.core.config import Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
+from gosmart_dictionary_service.model.auth import QuotaStatus
 from gosmart_dictionary_service.model.llm_config import (
     DEFAULT_EMBEDDING_CONFIG_TAG,
     DEFAULT_INFERENCE_CONFIG_TAG,
@@ -224,6 +225,10 @@ class ChatResponse(BaseModel):
     search_duration_ms: Optional[float] = Field(
         default=None,
         description="Dictionary search & NLU latency in milliseconds",
+    )
+    quota: Optional[QuotaStatus] = Field(
+        default=None,
+        description="Updated 5-hour LLM search/chat quota status for the authenticated user",
     )
 
 
