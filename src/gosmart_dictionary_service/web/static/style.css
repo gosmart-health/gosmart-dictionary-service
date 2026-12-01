@@ -828,6 +828,13 @@ th {
   color: var(--text);
 }
 
+.query-disclaimer {
+  margin: 0.35rem 0 0;
+  font-size: 0.76rem;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
 .explore-entity-header {
   display: flex;
   flex-wrap: wrap;
@@ -1102,4 +1109,9 @@ footer.footer {
   font-size: 0.84rem;
   padding: 1rem 1.25rem;
   text-align: center;
+}
+
+footer.footer a {
+  color: var(--link);
+  font-weight: 500;
 }

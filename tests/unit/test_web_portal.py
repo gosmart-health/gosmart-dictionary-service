@@ -840,6 +840,8 @@ def test_web_portal_quota_badge_local_time_attributes_and_429_banners(
     assert 'id="nav-quota-badge"' in drilldown_ok.text
     assert "1 / 1 queries left" in drilldown_ok.text
     assert "data-local-epoch=" in drilldown_ok.text
+    assert "Technical demonstration, not for clinical use." in drilldown_ok.text
+    assert 'href="https://gosmart.health/docs/gosmart-dictionary-service/"' in drilldown_ok.text
     assert stub_search.inspect_calls == 1
     assert stub_search.search_calls == 0
 
@@ -860,7 +862,11 @@ def test_web_portal_quota_badge_local_time_attributes_and_429_banners(
     assert stub_search.search_calls == 1  # Unchanged!
 
     # 4. Non-JS POST /chat fallback also returns HTTP 429 with #quota-exceeded-banner
-    chat_csrf = _extract_csrf(client.get("/chat").text)
+    chat_page = client.get("/chat")
+    assert chat_page.status_code == 200
+    assert "Technical demonstration, not for clinical use." in chat_page.text
+    assert 'href="https://gosmart.health/docs/gosmart-dictionary-service/"' in chat_page.text
+    chat_csrf = _extract_csrf(chat_page.text)
     chat_blocked = client.post(
         "/chat",
         data={"message": "Should be rate limited", "include_context": "on", "csrf_token": chat_csrf},
