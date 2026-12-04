@@ -2096,7 +2096,8 @@ class SearchService:
 
         vector_scores: Dict[str, float] = {}
         if precomputed_query_vec is not None:
-            query_vec: Optional[List[float]] = precomputed_query_vec
+            q_vec: List[float] = precomputed_query_vec
+            embed_ok = True
             if missing_ids:
                 missing_texts = [candidate_text_fn(cid, candidates[cid]) for cid in missing_ids]
                 missing_vecs = await self._safe_embed_texts(
@@ -2108,13 +2109,13 @@ class SearchService:
                     for cid, cvec in zip(missing_ids, missing_vecs):
                         if candidate_vec_cache is not None:
                             candidate_vec_cache[cid] = cvec
-                        vector_scores[cid] = cosine_similarity(query_vec, cvec)
+                        vector_scores[cid] = cosine_similarity(q_vec, cvec)
                 else:
-                    query_vec = None
-            if query_vec is not None and candidate_vec_cache is not None:
+                    embed_ok = False
+            if embed_ok and candidate_vec_cache is not None:
                 for cid in candidate_ids:
                     if cid not in vector_scores and cid in candidate_vec_cache:
-                        vector_scores[cid] = cosine_similarity(query_vec, candidate_vec_cache[cid])
+                        vector_scores[cid] = cosine_similarity(q_vec, candidate_vec_cache[cid])
         else:
             texts_to_embed = [query_text, *[candidate_text_fn(cid, candidates[cid]) for cid in missing_ids]]
             vectors = await self._safe_embed_texts(

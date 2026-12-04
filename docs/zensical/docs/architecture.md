@@ -58,7 +58,7 @@ sequenceDiagram
 
     User->>GS: "Find chest CT studies for patients with viral pneumonia"
     GS->>DS: search_dictionary("chest CT", scope="dicom") + search_dictionary("viral pneumonia", scope="clinical", include_related=true) + expand_descendants(...)
-    DS->>NeoDS: Hybrid Search (NLU + Lexical + HNSW Vector) + :IS_A / :MAPS_TO Traversal
+    DS->>NeoDS: Hybrid Search (NLU + Lucene Full-Text + In-Memory Vector Rerank) + :IS_A / :MAPS_TO Traversal
     NeoDS-->>DS: Modality="CT", BodyPart="CHEST", SNOMED + ICD-10/11 Coding Macros
     DS-->>GS: Grounded DICOM tags/values + expanded FHIR Coding Macro set
     GS->>GS: Execute deterministic Cypher / QIDO-RS over patient DICOM+FHIR graph
@@ -90,7 +90,7 @@ flowchart TD
     subgraph ServiceLayer["Core Services & Genkit Flows"]
         USER_SVC["Registrant Auth & API Key Service"]
         NLU_SVC["Clinical NLU Service (spaCy + Reverse-Lookup + LLM Expansion)"]
-        HYBRID["Hybrid Search Service (Exact + Fulltext + HNSW)"]
+        HYBRID["Hybrid Search Service (Exact + Lucene Full-Text + In-Memory Vector Rerank)"]
         GRAPH_SVC["Ontology Traversal & Crosswalk Service"]
         GENKIT["Genkit Flows (Phrase Synthesis & Grounded AI Chat)"]
     end
@@ -98,14 +98,13 @@ flowchart TD
     subgraph GraphStore["Standalone Neo4j Knowledge Graph (No PHI)"]
         CONCEPTS["(:CodeSystem) / (:Concept) / (:DicomElement)"]
         ONTOLOGY["[:IS_A] / [:MAPS_TO] / [:USES_ELEMENT]"]
-        VEC_NODES["Decoupled (:Embedding) Nodes (Text + Offline GNN)"]
+        FT_IDX["Neo4j Lucene Full-Text Indexes (Clinical & DICOM)"]
         USERS_CFG["(:User)-[:HAS_API_KEY]->(:ApiKey) & System (:LLM_Config)"]
     end
 
     subgraph IngestLayer["Ingestion & Offline ML Pipelines"]
         ING_ACT["Pykka Ingestion Actors (Athena + DICOM Batch UNWIND)"]
-        EMB_ACT["Pykka Embedding Actor (Text Vectors)"]
-        GNN_JOB["Offline GNN Trainer (Apple Silicon MPS / CUDA)"]
+        GNN_JOB["Optional Offline GNN / Analytics Pipelines"]
     end
 
     subgraph Sources["Primary External Standards"]
@@ -122,14 +121,13 @@ flowchart TD
     REST & MCP & CLI --> HYBRID & GRAPH_SVC & GENKIT
     HYBRID --> NLU_SVC
     NLU_SVC & HYBRID & GRAPH_SVC --> GENKIT
-    CONCEPTS & ONTOLOGY & VEC_NODES --> NLU_SVC & HYBRID & GRAPH_SVC
-    USERS_CFG --> AUTH_RL & GENKIT & EMB_ACT
+    CONCEPTS & ONTOLOGY & FT_IDX --> NLU_SVC & HYBRID & GRAPH_SVC
+    USERS_CFG --> AUTH_RL & GENKIT
 
     Sources --> ING_ACT
     ING_ACT --> CONCEPTS & ONTOLOGY
-    CONCEPTS --> EMB_ACT
+    CONCEPTS --> FT_IDX
     CONCEPTS & ONTOLOGY --> GNN_JOB
-    EMB_ACT & GNN_JOB --> VEC_NODES
 ```
 
 ### 3.2 Technology Stack
@@ -142,18 +140,18 @@ flowchart TD
 | **HTTP API** | `fastapi` + `uvicorn[standard]` | Versioned under `/api/v1` |
 | **MCP Server** | `mcp` Python SDK (`>=2.3,<3`) | Streamable HTTP (`/mcp`), SSE (`/mcp-sse`), and CLI `STDIO` transports with stateful `MCPSessionContextStore` |
 | **CLI** | `argparse` (`__main__.py`) | Entry points: `gosmart-dictionary-service`, `gosmart-ds` (`serve`, `mcp`, `bootstrap`, `ingest-dicom`, `ingest-clinical-terms`) |
-| **Graph & Vector Store** | Standalone `neo4j` (`>=6.4`) | Dedicated non-PHI graph + Full-Text (Lucene) + native HNSW Vector Index |
+| **Graph & Full-Text Store** | Standalone `neo4j` (`>=6.4`) | Dedicated non-PHI graph + Neo4j Lucene Full-Text Indexes (Cypher 25 `SEARCH`) |
 | **Clinical NLU** | `gosmart-clinical-nlu` (spaCy `textcat` + `entity_ruler`) | Trained `find_coding_schema` bundle (`nlu_models/intent_models.zip`) + dynamic DB schema alerts |
-| **LLM & Embeddings** | `genkit` (`genkit-google-genai`, `genkit-ollama`) | Dynamic provider resolution via system `:LLM_Config` (`embedding-v1` & `inference-v1`, e.g. `gemma4:e2b`) |
-| **Offline GNN Pipeline** | PyTorch + PyTorch Geometric (`train` group) | Offline structural embedding job (runs on Apple M5 MPS or 6 GB CUDA GPU) |
-| **Concurrency** | `pykka` Actor Model | Non-blocking bulk terminology ingestion and background batch embedding |
+| **LLM & Runtime Embeddings** | `genkit` (`genkit-google-genai`, `genkit-ollama`) | Dynamic provider resolution via system `:LLM_Config` (`embedding-v1` for in-memory cosine reranking & `inference-v1`, e.g. `gemma4:e2b`) |
+| **Offline GNN Pipeline** | PyTorch + PyTorch Geometric (`train` group) | Optional offline structural analytics / GNN experiments (Apple Silicon MPS / CUDA) |
+| **Concurrency** | `pykka` Actor Model | Non-blocking bulk terminology and DICOM ingestion (`DicomIngestionActor`, `ClinicalTermsIngestionActor`) |
 | **Configuration & Logs** | `pydantic-settings` (`GOSMART_DS_*`), `structlog` | `.env` + `tests/.env` resolution; rotating JSON/console logs (`stderr` stream on MCP `stdio`) |
 | **Documentation** | `zensical` (`docs` dependency group) | Hosted docs and local live preview under `docs/zensical/` |
 
 ### 3.3 Core Architectural Policies
 
 1. **Standalone Non-PHI Neo4j Deployment**
-   - Runs on its own dedicated Neo4j instance completely isolated from `gosmart-graphite` patient data. The graph holds only public terminology/ontology entities, `:Embedding` vectors, system `:LLM_Config`, and basic registrant `:User` / `:ApiKey` nodes.
+   - Runs on its own dedicated Neo4j instance completely isolated from `gosmart-graphite` patient data. The graph holds only public terminology/ontology entities (indexed by Neo4j Lucene full-text indexes), system `:LLM_Config`, and basic registrant `:User` / `:ApiKey` nodes.
 2. **Deterministic UUIDv5 Identity (`id`)**
    - Every graph node and relationship derives its primary `id` deterministically via UUIDv5 under a dedicated DNS namespace (`gosmart.dictionary.graph`) from canonicalized JSON identity keys—uniformly using `{system, code}` across clinical and DICOM code systems (e.g., `{"system": "http://snomed.info/sct", "code": "44054006"}` or `{"system": "http://gosmart.health/terminology/dicom-tag", "code": "00180050"}`).
    - Re-running an ingestor on a new Athena or DICOM release is strictly **idempotent** (`MERGE (c:Concept {id: row.id})`).
@@ -161,7 +159,7 @@ flowchart TD
    - Graph entities inherit from `AuditableNode` / `AuditableRelation` (`id`, `test_id`, `Action`, `ActedAt`, `ActedBy`, `CreatedAt`, `UpdatedAt`, `ExpiresAt`).
    - Retired DICOM attributes and deprecated clinical codes are **never hard-deleted**—historical clinical studies and FHIR resources still reference them. Instead, their status flags (`is_retired`, `is_deprecated`, `valid_end_date`) are updated, and superseded ontology edges transition to `NOT_<REL_TYPE>` (e.g., `:NOT_IS_A`, `:NOT_MAPS_TO`) while preserving provenance.
 4. **Actor Pattern for Long-Running / Blocking I/O**
-   - Terminology archives (OHDSI Athena CSVs, multi-million-row relationship tables) and batch vector embedding jobs run inside dedicated Pykka actors (`IngestionActor`, `EmbeddingActor`) so FastAPI and MCP endpoints remain responsive.
+   - Terminology archives (OHDSI Athena CSVs, multi-million-row relationship tables) and Innolitics DICOM JSON ingestion run inside dedicated Pykka actors (`DicomIngestionActor`, `ClinicalTermsIngestionActor`) so FastAPI and MCP endpoints remain responsive.
 5. **Production-Safe Test Isolation (`test_id`)**
    - All test-created nodes and relationships carry a non-empty `test_id`. Tests clean up matching `test_id` records **before** execution (rather than after) so post-test graph state remains inspectable on failure or completion.
 
@@ -315,22 +313,30 @@ Internally, all services operate on the unified FHIR `CodeSystem` / `Coding` mod
    }
    ```
 
-### 4.3 Decoupled Vector Embedding Pattern
+### 4.3 Retrieve-and-Rerank Search Pattern (Lucene + In-Memory Runtime Embeddings)
 
-Following `gosmart-graphite`'s decoupled vector index architecture, embeddings are stored on dedicated **`(:Embedding)`** nodes rather than inline properties on `:Concept` or `:DicomElement`:
+GoSmart DS intentionally **does not persist `:Embedding` nodes or HNSW vector indexes in Neo4j**. Persisting million-scale float vectors inside Neo4j creates severe RAM overhead, slows bulk ingestion, and couples database storage to a single embedding model version.
+
+Instead, both **Clinical (`:Concept`)** and **DICOM (`:DicomElement`, `:DicomCIOD`, `:DicomModule`, `:DicomMacro`, `:DicomSOPClass`, `:DicomConfidentialityProfile`)** searches use the same unified **Retrieve-and-Rerank** architecture:
 
 ```text
-(:Embedding {id, modelTag, size, vector, text, targetFieldTag})
+Query (+ LLM-Expanded Phrases)
       │
-      └── [:EMBEDS {aspect}] ──► (:Concept) or (:DicomElement)
+      ▼
+Neo4j Lucene Full-Text Indexes (Cypher 25 `SEARCH ... FULLTEXT INDEX`)
+  • concept_fulltext_idx          (:Concept)
+  • dicom_element_fulltext_idx    (:DicomElement)
+  • dicom_structure_fulltext_idx  (:DicomCIOD|:DicomModule|:DicomMacro|:DicomSOPClass|:DicomConfidentialityProfile)
+      │  (Top-K lexical candidates + 1-hop [:IS_A] parent convergence for Concepts)
+      ▼
+Runtime In-Memory Vector Reranking (EmbeddingService.compute_vectors)
+  • Batch-embeds query phrases + contextualized candidate summaries via active :LLM_Config (embedding-v1)
+  • Computes exact L2-normalized cosine similarity in Python memory with per-request candidate caching
+  • Gracefully falls back to pure Lucene BM25 ranking when the embedding provider is unavailable
 ```
 
-- **Avoids Semantic Dilution:** Each aspect of a concept can be embedded cleanly with structured context sentences rather than a noisy concatenated blob:
-  - `DISPLAY` — e.g., `"SNOMED CT Condition: Pulmonary embolism (59282003)"`
-  - `SYNONYM` — e.g., `"Clinical synonym: Blood clot in lung artery"`
-  - `DEFINITION` — e.g., `"DICOM Element (0018,0050) SliceThickness [DS]: Nominal slice thickness, in mm."`
-- **Multi-Model Coexistence:** Multiple embedding providers/models (configured via `:LLM_Config` `tag`, such as local Ollama `nomic-embed-text`, Vertex AI `gemini-embedding-001`, or offline GNN vectors) coexist in the graph, filtered by `e.modelTag` without mutating `:Concept` nodes.
-- **Native Cypher 25 `SEARCH`:** Both full-text (`SEARCH ... IN (FULLTEXT INDEX ...)`) and HNSW vector (`SEARCH ... IN (VECTOR INDEX ...)`) queries use native Cypher 25 `SEARCH` clauses (requiring Neo4j `2026.09+`), with filter-aware `LIMIT` headroom on full-text lookups to prevent post-filter candidate starvation.
+- **Zero Vector Storage & Instant Model Swaps:** Switching embedding models (e.g., local Ollama `embeddinggemma-2:270m` to Vertex AI `gemini-embedding-001`) only requires updating `:LLM_Config` (`embedding-v1`)—no multi-hour re-embedding or Neo4j index rebuild is ever needed.
+- **Native Cypher 25 `SEARCH`:** All full-text queries use native Cypher 25 `SEARCH ... IN (FULLTEXT INDEX ...)` clauses (requiring Neo4j `2026.09+`) with filter-aware `LIMIT` headroom to prevent post-filter candidate starvation.
 
 ### 4.4 Graph Neural Network (GNN) Capabilities & Offline Compute Model
 
@@ -338,8 +344,7 @@ Text embeddings capture surface/semantic similarity in prose, whereas GNN struct
 
 - **Offline Precomputation (Zero GPU in Production Server):**
   - Clinical ontologies only change when a new Athena / WHO / DICOM release is ingested (typically quarterly or semi-annually).
-  - GNN training (self-supervised link prediction / contrastive GraphSAGE or R-GCN via PyTorch Geometric) and full-graph vector inference run **offline on developer/workstation hardware** (isolated in an optional `train` dependency group) and bulk-write L2-normalized vectors into Neo4j as `(:Embedding {modelTag: "gnn-ontology-v1"})` nodes.
-  - At runtime, the FastAPI + MCP server performs standard Neo4j HNSW vector lookups—keeping the production Docker image **100% CPU-only** without PyTorch/CUDA bloat.
+  - Optional GNN training (self-supervised link prediction / contrastive GraphSAGE or R-GCN via PyTorch Geometric) runs **offline on developer/workstation hardware** (isolated in an optional `train` dependency group), keeping the production Docker image **100% CPU-only** without PyTorch/CUDA bloat.
 - **Hardware Footprint (~600k–1.5M Concepts, ~5M–10M Edges):**
   - Using **mini-batch neighbor sampling** (`NeighborLoader` / `LinkNeighborLoader`, e.g., 2 hops `[15, 10]`, batch size `1024–4096`, `fp16`/`bf16`), active mini-batch GPU memory is only **~0.5–1.5 GB**, while the full node feature table (~1.5–3 GB) resides in host/unified memory:
     - **Apple Silicon (M5, PyTorch `mps`):** Ideal primary training target—Unified Memory eliminates CPU-to-PCIe feature-slicing bottlenecks, completing epochs in minutes.
@@ -352,7 +357,7 @@ Text embeddings capture surface/semantic similarity in prose, whereas GNN struct
 
 ### 5.1 Ingestors (`src/gosmart_dictionary_service/ingestor/`)
 
-All ingestors implement a common streaming/chunked pipeline: **Validate Source → Normalize to Pydantic Models → Deterministic UUIDv5 Assignment → Batched `UNWIND` Cypher `MERGE` → Incremental `:Embedding` Enqueue**.
+All ingestors implement a common streaming/chunked pipeline: **Validate Source → Normalize to Pydantic Models → Deterministic UUIDv5 Assignment → Batched `UNWIND` Cypher `MERGE`** (with Neo4j Lucene full-text indexes updated automatically on commit).
 
 1. **Primary Clinical Ingestor — OHDSI Athena Bundle Loader (`clinical_terms_ingestor.py`)**
    - Serves as the **primary unified source** for clinical terminologies and ontologies (**SNOMED CT**, **LOINC**, **ICD-10**, **ICD-10-CM**, and **ICD-11** where included in the Athena bundle).
@@ -371,7 +376,7 @@ To guarantee **zero hallucinated codes** while aiding cross-domain discovery acr
 1. **Stage 1 — Trained spaCy NLU & Dynamic Schema Check (`ClinicalNLUService`):** Runs incoming queries through the trained `gosmart-clinical-nlu` (`find_coding_schema`) spaCy bundle (`GOSMART_DS_NLU_MODEL_PATH`, default `./nlu_models/intent_models.zip`) to extract `CODING_SCHEMA`, `CODING_CODE`, `DICOM_TAG`, and `DICOM_UID` spans, and inspects active Neo4j `:CodeSystem` / `:DicomElement` availability (cached for `GOSMART_DS_NLU_SCHEMA_CACHE_TTL_SEC` seconds) to alert users via `warnings` whenever an extracted schema is not loaded in the current database.
 2. **Stage 2 — Deterministic Exact Match (`score = 1.0`) & Reverse-Lookup Query Rewrite:** Resolves extracted codes/tags directly in Neo4j (`MatchSource.EXACT_CODE`, `score = 1.0`), replaces resolved code spans in the query string with their Neo4j `Concept.display` / `DicomElement.name` (`nlu.rewritten_query`), and strips unknown codes so unresolved raw numbers are never sent to the LLM.
 3. **Stage 3 — Genkit LLM Alternate Phrase Synthesis (`inference-v1` / `gemma4:e2b`):** Synthesizes up to `GOSMART_DS_NLU_MAX_ALTERNATE_PHRASES` concise clinical and DICOM alternate search phrases via Genkit (`GOSMART_DS_NLU_LLM_EXPANSION_ENABLED=true`, with graceful warning fallback if the inference provider is offline).
-4. **Stage 4 — Multi-Phrase Lucene + HNSW Semantic Vector Retrieval:** Batch-embeds the rewritten query and synthesized phrases via `EmbeddingService` (`embedding-v1`) and executes hybrid retrieval across both Clinical Concepts (Lucene `concept_fulltext_idx` + 1-hop `[:IS_A]` parent convergence + on-the-fly vector cosine rerank) and DICOM entities (Lucene `dicom_element_fulltext_idx` / `dicom_structure_fulltext_idx` + precomputed `embedding_vector_idx` HNSW search).
+4. **Stage 4 — Multi-Phrase Lucene + In-Memory Semantic Vector Reranking:** Batch-embeds the rewritten query and synthesized phrases via `EmbeddingService` (`embedding-v1`) and executes unified retrieve-and-rerank hybrid discovery across both Clinical Concepts (Lucene `concept_fulltext_idx` + 1-hop `[:IS_A]` parent convergence + runtime in-memory cosine rerank) and DICOM entities (Lucene `dicom_element_fulltext_idx` / `dicom_structure_fulltext_idx` + runtime in-memory cosine rerank over contextualized candidate text, sharing a per-request candidate vector cache).
 5. **Stage 5 — Discounted Probability & Consensus Aggregation:** Retains deterministic code matches at `score = 1.0` and aggregates discovered Clinical + DICOM candidates beneath them at discounted probabilities (`0.78` weight / `0.85` cap for `rewritten_query` when exact hits exist; `0.68` weight / `0.78` cap with `MatchSource.LLM_EXPANSION` for synthesized phrases, plus a `+0.03` multi-phrase consensus boost).
 
 ### 5.3 API & MCP Interfaces (`api/v1/` & `service/mcp_service.py`)
@@ -434,9 +439,8 @@ Stateful interactive sessions (`MCPSessionContextStore`, bounded by `GOSMART_DS_
 - `gosmart-ds serve` — Launch the FastAPI + remote MCP (`/mcp`, `/mcp-sse`) server.
 - `gosmart-ds mcp [--transport stdio|streamable-http|sse] [--host 127.0.0.1] [--port 8082]` — Launch the standalone MCP server (`stdio` default with logs routed to `stderr` for local IDE/desktop MCP clients).
 - `gosmart-ds bootstrap` — Apply idempotent Neo4j constraints/indexes and seed `:System`, root `GoSmart Health` `:Group`, and default `:LLM_Config` nodes.
-- `gosmart-ds ingest-dicom` / `gosmart-ds ingest-clinical-terms` — Run idempotent Pykka actor ingestion pipelines (`--profile full|valid|demo-core`, `--dry-run`, `--bootstrap`, `--compute-embeddings`) from local source directories.
-- `gosmart-ds embed` *(planned)* — Trigger or resume incremental text `:Embedding` generation across unembedded `:Concept` and `:DicomElement` nodes for a specified `:LLM_Config` tag.
-- `gosmart-ds train-gnn` *(optional `train` group)* — Export ontology topology + text features, train GraphSAGE / R-GCN on local MPS/CUDA, and write structural `:Embedding` nodes back to Neo4j.
+- `gosmart-ds ingest-dicom` / `gosmart-ds ingest-clinical-terms` — Run idempotent Pykka actor ingestion pipelines (`--profile full|valid|demo-core`, `--dry-run`, `--bootstrap`) from local source directories.
+- `gosmart-ds train-gnn` *(optional `train` group)* — Export ontology topology + text features and run offline GraphSAGE / R-GCN experiments on local MPS/CUDA.
 
 ---
 

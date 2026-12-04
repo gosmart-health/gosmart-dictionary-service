@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+from collections.abc import Sequence
 
 import pytest
 
@@ -226,7 +227,7 @@ def test_search_service_isolated_graph_operations(caplog: pytest.LogCaptureFixtu
                 seed_default_llm_configs=True,
             )
 
-            def _det_embed(texts: list[str] | tuple[str, ...], cfg: LLM_Config) -> list[list[float]]:
+            def _det_embed(texts: Sequence[str], cfg: LLM_Config) -> list[list[float]]:
                 dims = cfg.dimensions_truncated or cfg.dimensions or 768
                 out: list[list[float]] = []
                 for txt in texts:

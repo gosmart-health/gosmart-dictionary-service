@@ -24,7 +24,7 @@ and Genkit-powered LLM flows for terminology resolution and enrichment.
 
 - Python 3.14 (pinned in [`.python-version`](./.python-version))
 - [uv](https://docs.astral.sh/uv/)
-- Neo4j `2026.09+` (Cypher 25 native `SEARCH` clause for full-text and vector index queries)
+- Neo4j `2026.09+` (Cypher 25 native `SEARCH` clause for Lucene full-text index queries)
 
 ## Project layout
 
@@ -46,7 +46,7 @@ gosmart-dictionary-service/
 │       ├── db/                        # Neo4j async/sync driver & Cypher schema loader/DDL
 │       ├── api/                       # Versioned REST endpoints (`/api/v1/health`, `/auth`, `/chat`)
 │       ├── web/                       # Multi-page HTML portal (Jinja2 templates + static CSS/JS)
-│       ├── actor/                     # Pykka ThreadingActors (DicomIngestionActor, ClinicalTermsIngestionActor, EmbeddingActor)
+│       ├── actor/                     # Pykka ThreadingActors (DicomIngestionActor, ClinicalTermsIngestionActor)
 │       ├── ingestor/                  # Batched Neo4j dictionary ingesters (DicomIngesterService, ClinicalTermsIngesterService)
 │       ├── model/                     # Pydantic domain models (System, Auth, LLM_Config, Embedding, Search, DICOM, Clinical)
 │       ├── nlu/                       # External `gosmart-clinical-nlu` intent specs (`find_coding_schema`)
@@ -84,7 +84,7 @@ Configuration is loaded from `.env` (and environment variables prefixed with `GO
 | `GOSMART_DS_VECTOR_EMBED_PROVIDER` | `ollama` | Default embedding provider (`ollama`, `vertexai`, `googleai`) |
 | `GOSMART_DS_VECTOR_EMBED_SERVER_URL` | `http://localhost:11434` | Default Ollama/custom embedding server URL |
 | `GOSMART_DS_VECTOR_EMBED_MODEL` | `embeddinggemma-2:270m` | Default vector embedding model name |
-| `GOSMART_DS_VECTOR_EMBED_DIMENSIONS` | `768` | Output vector dimensionality for Neo4j vector index |
+| `GOSMART_DS_VECTOR_EMBED_DIMENSIONS` | `768` | Output vector dimensionality for runtime in-memory semantic reranking |
 | `GOSMART_DS_VECTOR_EMBED_TAG` | `embedding-v1` | Default `LLM_Config.tag` seeded for embeddings |
 | `GOSMART_DS_INFERENCE_PROVIDER` | `ollama` | Default inference provider (`ollama`, `vertexai`, `googleai`) |
 | `GOSMART_DS_INFERENCE_SERVER_URL` | `http://localhost:11434` | Default Ollama/custom inference server URL |
@@ -139,9 +139,8 @@ uv run gosmart-ds bootstrap
 # Validate DICOM seed files (dry run — zero DB writes)
 uv run gosmart-ds ingest-dicom --source-dir ./data-source/dicom --dry-run
 
-# Ingest DICOM standard dictionary into Neo4j (and optionally compute 768-dim embeddings)
+# Ingest DICOM standard dictionary into Neo4j (indexed by Neo4j Lucene full-text indexes; semantic reranking runs in memory at query time)
 uv run gosmart-ds ingest-dicom --source-dir ./data-source/dicom --bootstrap
-uv run gosmart-ds ingest-dicom --source-dir ./data-source/dicom --bootstrap --compute-embeddings
 
 # Validate OHDSI Athena clinical terms CSVs (dry run — zero DB writes)
 uv run gosmart-ds ingest-clinical-terms --source-dir ./data-source/clinical-terms --profile full --dry-run
@@ -177,7 +176,7 @@ uv run gosmart-clinical-nlu parse --model nlu_models/intent_models.zip "Look up 
 2. **Deterministic Exact Hits (`score = 1.0`)**: Resolved codes/tags remain at the top of `hits` with `MatchSource.EXACT_CODE` (unknown codes in loaded schemas emit a warning and are skipped so raw numbers are never hallucinated).
 3. **Reverse-Lookup Query Rewriting**: Replaces extracted code spans in the query string with their human-readable Neo4j `Concept.display` / `DicomElement.name` (`nlu.rewritten_query`).
 4. **LLM Alternate Phrase Synthesis (`gemma4:e2b`)**: Uses the active `inference-v1` `LLM_Config` via Genkit (`expand_with_llm=True` by default, with graceful fallback if offline) to synthesize medical/DICOM synonyms (`nlu.synthesized_phrases`).
-5. **Discounted Hybrid Aggregation**: Executes Lucene full-text + HNSW/embedding vector search across both Clinical Concepts and DICOM entities for the rewritten query and synthesized phrases, aggregating discovered matches beneath deterministic hits at discounted probabilities (`<= 0.85`).
+5. **Discounted Hybrid Aggregation**: Executes Neo4j Lucene full-text retrieval (`concept_fulltext_idx`, `dicom_element_fulltext_idx`, `dicom_structure_fulltext_idx`) followed by local in-memory runtime vector embedding cosine reranking across both Clinical Concepts and DICOM entities for the rewritten query and synthesized phrases, aggregating discovered matches beneath deterministic hits at discounted probabilities (`<= 0.85`).
 
 ```python
 from gosmart_dictionary_service.model.search import ResponseFormat, SearchEntityType
