@@ -11,13 +11,11 @@ from typing import Any, Dict, List, Optional
 
 from gosmart_dictionary_service.actor.clinical_terms_ingestion_actor import ClinicalTermsIngestionActor
 from gosmart_dictionary_service.actor.dicom_ingestion_actor import DicomIngestionActor
-from gosmart_dictionary_service.actor.embedding_actor import EmbeddingActor
 from gosmart_dictionary_service.core.logging import setup_logging
 from gosmart_dictionary_service.db.neo4j import neo4j_client
 from gosmart_dictionary_service.main import run
 from gosmart_dictionary_service.model.actor_message import ClinicalTermsIngestMessage, DicomIngestMessage
 from gosmart_dictionary_service.model.clinical.constants import ClinicalIngestionProfile
-from gosmart_dictionary_service.model.llm_config import DEFAULT_EMBEDDING_CONFIG_TAG
 from gosmart_dictionary_service.model.result import STATUS_OK
 from gosmart_dictionary_service.service.mcp_service import build_mcp_transport_security, run_mcp_server
 from gosmart_dictionary_service.service.system_service import system_service
@@ -105,35 +103,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Skip ingesting :REFERENCES_STANDARD edges",
     )
     ingest_parser.add_argument(
-        "--compute-embeddings",
-        action="store_true",
-        help="Compute and persist :Embedding nodes for DICOM name and description fields",
-    )
-    ingest_parser.add_argument(
-        "--embedding-tag",
-        default=DEFAULT_EMBEDDING_CONFIG_TAG,
-        help=f"LLM_Config tag for embeddings (default: {DEFAULT_EMBEDDING_CONFIG_TAG})",
-    )
-    ingest_parser.add_argument(
-        "--embedding-batch-size",
-        type=int,
-        default=64,
-        help="Texts per embedding provider batch (default: 64)",
-    )
-    ingest_parser.add_argument(
-        "--no-skip-existing-embeddings",
-        action="store_true",
-        help="Recompute embeddings even when existing :Embedding text is unchanged",
-    )
-    ingest_parser.add_argument(
-        "--raw-embedding-text",
-        action="store_true",
-        help="Embed raw name/description text without DICOM entity context prefix",
-    )
-    ingest_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Validate seed files and report counts without writing to Neo4j or calling LLMs",
+        help="Validate seed files and report counts without writing to Neo4j",
     )
 
     # ingest-clinical-terms
@@ -232,45 +204,9 @@ def _build_parser() -> argparse.ArgumentParser:
     clinical_parser.add_argument("--bootstrap", action="store_true", help="Bootstrap System/Group/LLM_Config first")
     clinical_parser.add_argument("--no-schema", action="store_true", help="Skip applying Neo4j DDL schema first")
     clinical_parser.add_argument(
-        "--compute-embeddings",
-        action="store_true",
-        help="Compute and persist :Embedding nodes for ingested :Concept nodes (opt-in; slow on full dataset)",
-    )
-    clinical_parser.add_argument(
-        "--embed-all-concepts",
-        action="store_true",
-        help="Embed non-standard and deprecated concepts too (default restricts to valid Standard/Classification)",
-    )
-    clinical_parser.add_argument(
-        "--embed-synonyms",
-        action="store_true",
-        help="Also generate separate :Embedding nodes for concept synonyms",
-    )
-    clinical_parser.add_argument(
-        "--embedding-tag",
-        default=DEFAULT_EMBEDDING_CONFIG_TAG,
-        help=f"LLM_Config tag for embeddings (default: {DEFAULT_EMBEDDING_CONFIG_TAG})",
-    )
-    clinical_parser.add_argument(
-        "--embedding-batch-size",
-        type=int,
-        default=64,
-        help="Texts per embedding provider batch (default: 64)",
-    )
-    clinical_parser.add_argument(
-        "--no-skip-existing-embeddings",
-        action="store_true",
-        help="Recompute embeddings even when existing :Embedding text is unchanged",
-    )
-    clinical_parser.add_argument(
-        "--raw-embedding-text",
-        action="store_true",
-        help="Embed raw concept display text without vocabulary/domain/code context prefix",
-    )
-    clinical_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Stream and validate Athena CSVs and report counts without writing to Neo4j or calling LLMs",
+        help="Stream and validate Athena CSVs and report counts without writing to Neo4j",
     )
 
     return parser
@@ -324,8 +260,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 neo4j_client._sync_driver = None
 
     if args.command == "ingest-dicom":
-        embedding_actor = EmbeddingActor.start() if args.compute_embeddings else None
-        ingestion_actor = DicomIngestionActor.start(embedding_actor_ref=embedding_actor)
+        ingestion_actor = DicomIngestionActor.start()
         try:
             msg = DicomIngestMessage(
                 source_dir=args.source_dir,
@@ -336,11 +271,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 bootstrap_system=args.bootstrap,
                 include_references=not args.no_references,
                 include_reference_edges=not args.no_reference_edges,
-                compute_embeddings=args.compute_embeddings,
-                embedding_tag=args.embedding_tag,
-                embedding_batch_size=args.embedding_batch_size,
-                skip_existing_embeddings=not args.no_skip_existing_embeddings,
-                use_contextual_embedding_text=not args.raw_embedding_text,
                 dry_run=args.dry_run,
             )
             res = ingestion_actor.ask(msg)
@@ -351,8 +281,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         finally:
             ingestion_actor.stop()
-            if embedding_actor is not None:
-                embedding_actor.stop()
             if neo4j_client._sync_driver is not None:
                 neo4j_client._sync_driver.close()
                 neo4j_client._sync_driver = None
@@ -364,8 +292,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.include_deprecated:
             include_deprecated = True
 
-        embedding_actor = EmbeddingActor.start() if args.compute_embeddings else None
-        ingestion_actor = ClinicalTermsIngestionActor.start(embedding_actor_ref=embedding_actor)
+        ingestion_actor = ClinicalTermsIngestionActor.start()
         try:
             msg = ClinicalTermsIngestMessage(
                 source_dir=args.source_dir,
@@ -388,13 +315,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 test_id=args.test_id,
                 ensure_schema=not args.no_schema,
                 bootstrap_system=args.bootstrap,
-                compute_embeddings=args.compute_embeddings,
-                embed_standard_only=not args.embed_all_concepts,
-                embed_synonyms=args.embed_synonyms,
-                embedding_tag=args.embedding_tag,
-                embedding_batch_size=args.embedding_batch_size,
-                skip_existing_embeddings=not args.no_skip_existing_embeddings,
-                use_contextual_embedding_text=not args.raw_embedding_text,
                 dry_run=args.dry_run,
             )
             res = ingestion_actor.ask(msg)
@@ -405,8 +325,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         finally:
             ingestion_actor.stop()
-            if embedding_actor is not None:
-                embedding_actor.stop()
             if neo4j_client._sync_driver is not None:
                 neo4j_client._sync_driver.close()
                 neo4j_client._sync_driver = None

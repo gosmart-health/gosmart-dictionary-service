@@ -30,7 +30,8 @@ DEFAULT_GROUP_TYPE = "HEALTH_SYSTEM"
 DEFAULT_GROUP_DESCRIPTION = "Top-level GoSmart Health platform organization owning system LLM configurations"
 
 TEST_CLEANUP_LABELS: Tuple[str, ...] = (
-    "Embedding",
+    "Concept",
+    "CodeSystem",
     "DicomElement",
     "DicomCIOD",
     "DicomModule",

@@ -137,7 +137,7 @@ def test_search_hit_to_citation_maps_clinical_dicom_and_related_drilldowns() -> 
         id="uuid-dicom-00180050",
         entity_type=SearchEntityType.DICOM_ELEMENT,
         score=0.81,
-        match_sources=[MatchSource.FULLTEXT, MatchSource.VECTOR, MatchSource.HYBRID],
+        match_sources=[MatchSource.FULLTEXT, MatchSource.HYBRID],
         coding=FHIRCoding(
             system="http://gosmart.health/terminology/dicom-tag",
             code="00180050",

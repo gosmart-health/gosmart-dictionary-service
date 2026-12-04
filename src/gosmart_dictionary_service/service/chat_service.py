@@ -300,8 +300,6 @@ def _primary_source_label(match_sources: Sequence[MatchSource]) -> str:
         return "exact"
     if MatchSource.HYBRID in match_sources:
         return "hybrid"
-    if MatchSource.VECTOR in match_sources and MatchSource.FULLTEXT not in match_sources:
-        return "vector"
     if MatchSource.FULLTEXT in match_sources:
         return "fulltext"
     if match_sources:

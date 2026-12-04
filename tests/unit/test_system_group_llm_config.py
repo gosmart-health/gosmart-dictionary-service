@@ -1,9 +1,8 @@
-"""Unit tests for Phase 1 platform backbone: System, Group, LLM_Config, Embedding, schema loader, and services."""
+"""Unit tests for Phase 1 platform backbone: System, Group, LLM_Config, schema loader, and services."""
 
 from __future__ import annotations
 
 import asyncio
-import math
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -27,12 +26,7 @@ from gosmart_dictionary_service.db.schema_loader import (
     load_schema_statements,
 )
 from gosmart_dictionary_service.model.auth import BelongsToRelation, GroupNode
-from gosmart_dictionary_service.model.embedding import (
-    DEFAULT_EMBEDDING_VECTOR_DIMENSIONS,
-    DictionaryEmbeddingFieldTag,
-    Embedding,
-    EmbedsRelation,
-)
+from gosmart_dictionary_service.model.embedding import DEFAULT_EMBEDDING_VECTOR_DIMENSIONS
 from gosmart_dictionary_service.model.llm_config import (
     DEFAULT_EMBEDDING_CONFIG_TAG,
     DEFAULT_INFERENCE_CONFIG_TAG,
@@ -57,7 +51,7 @@ def test_settings_default_llm_and_embedding_values() -> None:
     settings = make_test_settings()
     assert settings.VECTOR_EMBED_PROVIDER == "ollama"
     assert settings.VECTOR_EMBED_MODEL == "embeddinggemma-2:270m"
-    assert settings.VECTOR_EMBED_DIMENSIONS == 768
+    assert settings.VECTOR_EMBED_DIMENSIONS == DEFAULT_EMBEDDING_VECTOR_DIMENSIONS == 768
     assert settings.VECTOR_EMBED_TAG == DEFAULT_EMBEDDING_CONFIG_TAG
     assert settings.INFERENCE_PROVIDER == "ollama"
     assert settings.INFERENCE_MODEL == "gemma4:e2b"
@@ -199,60 +193,9 @@ def test_llm_config_builders_for_ollama_and_cloud_gemini() -> None:
         )
 
 
-def test_embedding_and_embeds_relation_with_dictionary_field_tags() -> None:
-    vec = [1.0 / math.sqrt(DEFAULT_EMBEDDING_VECTOR_DIMENSIONS)] * DEFAULT_EMBEDDING_VECTOR_DIMENSIONS
-    emb_name = Embedding(
-        modelTag=DEFAULT_EMBEDDING_CONFIG_TAG,
-        vector=vec,
-        text="Patient's Name",
-        targetFieldTag=DictionaryEmbeddingFieldTag.NAME,
-        target_node_id="elem-00100010",
-    )
-    emb_desc = Embedding(
-        modelTag=DEFAULT_EMBEDDING_CONFIG_TAG,
-        vector=vec,
-        text="Patient's full legal name.",
-        targetFieldTag=DictionaryEmbeddingFieldTag.DESCRIPTION,
-        target_node_id="elem-00100010",
-    )
-    assert emb_name.size == 768
-    assert emb_name.targetFieldTag == "NAME"
-    assert emb_desc.targetFieldTag == "DESCRIPTION"
-    assert emb_name.id == Embedding.compute_target_scoped_id(
-        "elem-00100010", DEFAULT_EMBEDDING_CONFIG_TAG, DictionaryEmbeddingFieldTag.NAME
-    )
-    assert emb_name.id != emb_desc.id
-
-    emb_test = Embedding(
-        modelTag=DEFAULT_EMBEDDING_CONFIG_TAG,
-        vector=vec,
-        text="Patient's Name",
-        targetFieldTag=DictionaryEmbeddingFieldTag.NAME,
-        target_node_id="elem-00100010",
-        test_id="test_embed_iso",
-    )
-    assert emb_test.id != emb_name.id
-
-    rel = EmbedsRelation(
-        start_node_id=emb_name.id,
-        end_node_id="elem-00100010",
-        aspect=DictionaryEmbeddingFieldTag.NAME,
-    )
-    assert rel.aspect == "NAME"
-
-    with pytest.raises(ValidationError):
-        Embedding(
-            modelTag="embedding-v1",
-            vector=[0.1, float("nan")],
-            text="Invalid",
-            targetFieldTag=DictionaryEmbeddingFieldTag.NAME,
-        )
-
-
 def test_schema_loader_parses_all_allowlisted_scripts_and_executes() -> None:
     assert SCHEMA_SCRIPT_FILES == (
         "system_schema.cypher",
-        "embedding_schema.cypher",
         "dicom_schema.cypher",
         "clinical_schema.cypher",
     )
@@ -261,13 +204,14 @@ def test_schema_loader_parses_all_allowlisted_scripts_and_executes() -> None:
     assert sources == set(SCHEMA_SCRIPT_FILES)
     assert len(statements) > 30
 
-    # Verify System, Embedding, and DICOM constraints and full-text indexes are present
+    # Verify System, DICOM, and Clinical constraints and full-text indexes are present
     joined = "\n".join(stmt.statement for stmt in statements)
     assert "llm_config_sys_id_unique" in joined
-    assert "embedding_vector_idx" in joined
+    assert "embedding_vector_idx" not in joined
     assert "dicom_element_id_unique" in joined
     assert "dicom_element_fulltext_idx" in joined
     assert "dicom_structure_fulltext_idx" in joined
+    assert "DicomConfidentialityProfile" in joined
     assert "code_system_id_unique" in joined
     assert "concept_id_unique" in joined
     assert "concept_fulltext_idx" in joined

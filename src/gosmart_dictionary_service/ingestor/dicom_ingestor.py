@@ -8,7 +8,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, LiteralString, Optional, Tuple, cast
+from typing import Any, Dict, List, LiteralString, Optional, Tuple, cast
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -16,7 +16,6 @@ from gosmart_dictionary_service.core.config import Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
 from gosmart_dictionary_service.db.schema_loader import apply_schema_sync
-from gosmart_dictionary_service.model.actor_message import EmbeddingItem
 from gosmart_dictionary_service.model.dicom import (
     DicomAttributeSeed,
     DicomAuditableNode,
@@ -46,14 +45,7 @@ from gosmart_dictionary_service.model.dicom import (
     UsesElementRelation,
     normalize_dicom_tag_hex,
 )
-from gosmart_dictionary_service.model.embedding import DictionaryEmbeddingFieldTag
-from gosmart_dictionary_service.model.llm_config import DEFAULT_EMBEDDING_CONFIG_TAG
-from gosmart_dictionary_service.service.embedding_service import (
-    EmbeddingBatchReport,
-    EmbeddingService,
-)
 from gosmart_dictionary_service.service.system_service import (
-    DEFAULT_GROUP_NAME,
     SystemService,
     normalize_test_id,
 )
@@ -112,34 +104,9 @@ class DicomIngestionOptions(BaseModel):
         default=True,
         description="Deduplicate :REFERENCES_STANDARD edges per (owner_node_id, source_url)",
     )
-    compute_embeddings: bool = Field(
-        default=False,
-        description="Compute and persist :Embedding nodes for DICOM node name/description fields",
-    )
-    embedding_tag: str = Field(
-        default=DEFAULT_EMBEDDING_CONFIG_TAG,
-        description="LLM_Config purpose tag for embedding computation",
-    )
-    embedding_group_code: Optional[str] = Field(
-        default=None,
-        description="Optional Group code override for resolving embedding LLM_Config",
-    )
-    embedding_group_name: Optional[str] = Field(
-        default=DEFAULT_GROUP_NAME,
-        description="Sponsoring Group name for resolving embedding LLM_Config",
-    )
-    embedding_batch_size: int = Field(default=64, gt=0, description="Texts per embedding provider batch")
-    skip_existing_embeddings: bool = Field(
-        default=True,
-        description="Skip re-embedding nodes whose text has not changed",
-    )
-    use_contextual_embedding_text: bool = Field(
-        default=True,
-        description="Include lightweight DICOM entity context in embedding text (Option A)",
-    )
     dry_run: bool = Field(
         default=False,
-        description="Load and validate all seed files without writing to Neo4j or computing embeddings",
+        description="Load and validate all seed files without writing to Neo4j",
     )
 
     @field_validator("source_dir", mode="before")
@@ -166,14 +133,6 @@ class DicomIngestionReport(BaseModel):
     skipped_edges: Dict[str, int] = Field(
         default_factory=dict,
         description="Count of skipped edges due to wildcards or unmatched references",
-    )
-    embedding_candidates_count: int = Field(
-        default=0,
-        description="Total embeddable (node, NAME|DESCRIPTION) text items extracted",
-    )
-    embedding_report: Optional[EmbeddingBatchReport] = Field(
-        default=None,
-        description="Embedding computation summary when compute_embeddings=True and dry_run=False",
     )
     duration_ms: float = Field(default=0.0, description="Total elapsed duration in milliseconds")
 
@@ -435,131 +394,6 @@ def load_dicom_seed_bundle(
     return bundle
 
 
-def extract_dicom_embedding_items(
-    bundle: DicomParsedBundle,
-    *,
-    contextual: bool = True,
-) -> List[EmbeddingItem]:
-    """Extract ``EmbeddingItem`` targets for every DICOM node carrying a non-empty ``name`` or ``description``."""
-    items: List[EmbeddingItem] = []
-
-    for elem in bundle.elements:
-        if elem.name:
-            if contextual:
-                prefix = f"DICOM Element {elem.tag} {elem.keyword}".strip()
-                name_text = f"{prefix}: {elem.name}"
-            else:
-                name_text = elem.name
-            items.append(
-                EmbeddingItem(
-                    target_node_id=elem.id,
-                    target_label=elem.__label__,
-                    target_field_tag=DictionaryEmbeddingFieldTag.NAME,
-                    text=name_text,
-                )
-            )
-        if elem.description:
-            desc_text = f"DICOM Element {elem.tag} {elem.name}: {elem.description}" if contextual else elem.description
-            items.append(
-                EmbeddingItem(
-                    target_node_id=elem.id,
-                    target_label=elem.__label__,
-                    target_field_tag=DictionaryEmbeddingFieldTag.DESCRIPTION,
-                    text=desc_text,
-                )
-            )
-
-    for ciod in bundle.ciods:
-        if ciod.name:
-            items.append(
-                EmbeddingItem(
-                    target_node_id=ciod.id,
-                    target_label=ciod.__label__,
-                    target_field_tag=DictionaryEmbeddingFieldTag.NAME,
-                    text=f"DICOM CIOD: {ciod.name}" if contextual else ciod.name,
-                )
-            )
-        if ciod.description:
-            items.append(
-                EmbeddingItem(
-                    target_node_id=ciod.id,
-                    target_label=ciod.__label__,
-                    target_field_tag=DictionaryEmbeddingFieldTag.DESCRIPTION,
-                    text=f"DICOM CIOD {ciod.name}: {ciod.description}" if contextual else ciod.description,
-                )
-            )
-
-    for module in bundle.modules:
-        if module.name:
-            items.append(
-                EmbeddingItem(
-                    target_node_id=module.id,
-                    target_label=module.__label__,
-                    target_field_tag=DictionaryEmbeddingFieldTag.NAME,
-                    text=f"DICOM Module: {module.name}" if contextual else module.name,
-                )
-            )
-        if module.description:
-            items.append(
-                EmbeddingItem(
-                    target_node_id=module.id,
-                    target_label=module.__label__,
-                    target_field_tag=DictionaryEmbeddingFieldTag.DESCRIPTION,
-                    text=f"DICOM Module {module.name}: {module.description}" if contextual else module.description,
-                )
-            )
-
-    for macro in bundle.macros:
-        if macro.name:
-            items.append(
-                EmbeddingItem(
-                    target_node_id=macro.id,
-                    target_label=macro.__label__,
-                    target_field_tag=DictionaryEmbeddingFieldTag.NAME,
-                    text=f"DICOM Macro: {macro.name}" if contextual else macro.name,
-                )
-            )
-        if macro.description:
-            items.append(
-                EmbeddingItem(
-                    target_node_id=macro.id,
-                    target_label=macro.__label__,
-                    target_field_tag=DictionaryEmbeddingFieldTag.DESCRIPTION,
-                    text=f"DICOM Macro {macro.name}: {macro.description}" if contextual else macro.description,
-                )
-            )
-
-    for sop in bundle.sop_classes:
-        if sop.name:
-            sop_text = f"DICOM SOP Class {sop.sop_class_uid} ({sop.ciod_name}): {sop.name}" if contextual else sop.name
-            items.append(
-                EmbeddingItem(
-                    target_node_id=sop.id,
-                    target_label=sop.__label__,
-                    target_field_tag=DictionaryEmbeddingFieldTag.NAME,
-                    text=sop_text,
-                )
-            )
-
-    for prof in bundle.confidentiality_profiles:
-        if prof.name:
-            prof_text = (
-                f"DICOM Confidentiality Profile {prof.tag} (Basic={prof.basic_profile}): {prof.name}"
-                if contextual
-                else prof.name
-            )
-            items.append(
-                EmbeddingItem(
-                    target_node_id=prof.id,
-                    target_label=prof.__label__,
-                    target_field_tag=DictionaryEmbeddingFieldTag.NAME,
-                    text=prof_text,
-                )
-            )
-
-    return items
-
-
 def _build_node_merge_cypher(label: str) -> LiteralString:
     if label not in _ALLOWED_NODE_LABELS:
         raise ValueError(f"Unsupported DICOM node label: '{label}'")
@@ -642,24 +476,18 @@ def _chunked(items: Sequence[Any], batch_size: int) -> List[Sequence[Any]]:
 
 
 class DicomIngesterService:
-    """Service executing idempotent batched Neo4j ingestion and optional embedding for DICOM standards."""
+    """Service executing idempotent batched Neo4j ingestion for DICOM standards."""
 
     def __init__(
         self,
         *,
         client: Optional[Neo4jClient] = None,
         system_service: Optional[SystemService] = None,
-        embedding_service: Optional[EmbeddingService] = None,
         settings: Optional[Settings] = None,
     ) -> None:
         self.client = client or neo4j_client
         self.settings = settings or get_settings()
         self.system_service = system_service or SystemService(client=self.client)
-        self.embedding_service = embedding_service or EmbeddingService(
-            client=self.client,
-            llm_config_service=self.system_service.llm_service,
-            settings=self.settings,
-        )
 
     def _merge_nodes_sync(
         self,
@@ -712,10 +540,8 @@ class DicomIngesterService:
     def ingest_sync(
         self,
         options: DicomIngestionOptions,
-        *,
-        embed_callback: Optional[Callable[[List[EmbeddingItem], DicomIngestionOptions], EmbeddingBatchReport]] = None,
     ) -> DicomIngestionReport:
-        """Synchronously ingest the DICOM dictionary (and optionally compute node embeddings)."""
+        """Synchronously ingest the DICOM dictionary into Neo4j."""
         start_time = time.perf_counter()
         norm_test_id = normalize_test_id(options.test_id)
 
@@ -726,10 +552,6 @@ class DicomIngesterService:
             include_references=options.include_references,
             include_reference_edges=options.include_reference_edges,
             dedupe_reference_edges_per_owner=options.dedupe_reference_edges_per_owner,
-        )
-        embedding_items = extract_dicom_embedding_items(
-            bundle,
-            contextual=options.use_contextual_embedding_text,
         )
 
         if options.dry_run:
@@ -756,8 +578,6 @@ class DicomIngesterService:
                     + len(bundle.macro_references_standard),
                 },
                 skipped_edges=dict(bundle.skipped_edges),
-                embedding_candidates_count=len(embedding_items),
-                embedding_report=None,
                 duration_ms=round((time.perf_counter() - start_time) * 1000, 2),
             )
 
@@ -902,30 +722,12 @@ class DicomIngesterService:
             "REFERENCES_STANDARD": mod_refs_count + macro_refs_count,
         }
 
-        embedding_report: Optional[EmbeddingBatchReport] = None
-        if options.compute_embeddings and embedding_items:
-            if embed_callback is not None:
-                embedding_report = embed_callback(embedding_items, options)
-            else:
-                embedding_report = self.embedding_service.embed_items_sync(
-                    embedding_items,
-                    tag=options.embedding_tag,
-                    group_code=options.embedding_group_code,
-                    group_name=options.embedding_group_name,
-                    batch_size=options.embedding_batch_size,
-                    skip_existing=options.skip_existing_embeddings,
-                    test_id=norm_test_id,
-                    acted_by=options.acted_by,
-                )
-
         duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
         logger.info(
             "dicom_ingestion_completed",
             source_dir=str(options.source_dir.resolve()),
             total_nodes=sum(node_counts.values()),
             total_relations=sum(relation_counts.values()),
-            embedding_candidates=len(embedding_items),
-            embeddings_persisted=embedding_report.persisted_count if embedding_report else 0,
             test_id=norm_test_id,
             duration_ms=duration_ms,
         )
@@ -936,8 +738,6 @@ class DicomIngesterService:
             node_counts=node_counts,
             relation_counts=relation_counts,
             skipped_edges=dict(bundle.skipped_edges),
-            embedding_candidates_count=len(embedding_items),
-            embedding_report=embedding_report,
             duration_ms=duration_ms,
         )
 
@@ -961,7 +761,6 @@ __all__ = [
     "DicomIngestionReport",
     "DicomParsedBundle",
     "load_dicom_seed_bundle",
-    "extract_dicom_embedding_items",
     "DicomIngesterService",
     "dicom_ingester_service",
 ]
