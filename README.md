@@ -251,6 +251,8 @@ Example MCP client configuration (Streamable HTTP or local `stdio`):
   - API Key Management & MCP Client Setup: <http://127.0.0.1:8081/keys> (includes interactive **Connect an MCP Agent** configurator with target file paths, Copy JSON, and Download JSON for Cursor, Claude Code, Claude Desktop, Gemini CLI, and Antigravity)
   - Grounded Dictionary AI Chat: <http://127.0.0.1:8081/chat> (unified Clinical + DICOM NLU grounding with scope selector, related-concept toggle, collapsible tabular FHIR citations, live remaining query counter, and local-time quota reset banner)
   - Ontology & Dictionary Explorer: <http://127.0.0.1:8081/explore> (entity drill-down inspector with FHIR coding macros, categorized relationship tables, Graph-UI-ready neighborhood JSON, and unmetered code/neighborhood drill-downs)
+  - Terms of Use: <http://127.0.0.1:8081/terms-of-use> (public legal notice emphasizing non-clinical open-source technical demonstration, no resale/API proxying, and terminology attribution)
+  - Privacy Policy: <http://127.0.0.1:8081/privacy-policy> (public privacy policy with explicit do-not-submit-PHI notice and compliance contact)
 - **REST API & MCP Endpoints**:
   - Interactive API docs: <http://127.0.0.1:8081/docs>
   - Health endpoint: <http://127.0.0.1:8081/api/v1/health>

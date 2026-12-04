@@ -598,6 +598,34 @@ async def home_page(
     )
 
 
+@web_router.get("/terms-of-use", response_class=HTMLResponse)
+async def terms_of_use_page(
+    request: Request,
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Response:
+    """Render the public Terms of Use page."""
+    return _render(
+        request,
+        "terms_of_use.html",
+        {"active_page": "terms"},
+        current_user=current_user,
+    )
+
+
+@web_router.get("/privacy-policy", response_class=HTMLResponse)
+async def privacy_policy_page(
+    request: Request,
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Response:
+    """Render the public Privacy Policy page."""
+    return _render(
+        request,
+        "privacy_policy.html",
+        {"active_page": "privacy"},
+        current_user=current_user,
+    )
+
+
 @web_router.get("/register", response_class=HTMLResponse)
 async def register_page(
     request: Request,

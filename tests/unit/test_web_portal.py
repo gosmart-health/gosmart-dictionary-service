@@ -886,3 +886,72 @@ def test_web_portal_quota_badge_local_time_attributes_and_429_banners(
     assert "formatEpochToLocalTime" in js.text
     assert "showQuotaExceededBanner" in js.text
     assert "hydrateAllLocalTimestamps" in js.text
+
+
+def test_legal_pages_footer_links_and_signup_terms_reference(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_services(monkeypatch, dev_mode=True)
+
+    # 1. Public Terms of Use page renders without authentication
+    terms_resp = client.get("/terms-of-use")
+    assert terms_resp.status_code == 200
+    assert "text/html" in terms_resp.headers["content-type"]
+    assert "Terms of Use" in terms_resp.text
+    assert (
+        "technical demonstration of open-source software to aid in software design and development" in terms_resp.text
+    )
+    assert "Not for Clinical Use" in terms_resp.text
+    assert "https://ds.gosmart.health" in terms_resp.text
+    assert "resell" in terms_resp.text
+    assert "proxying" in terms_resp.text
+    assert "SNOMED CT" in terms_resp.text
+    assert "compliance@gosmart.health" in terms_resp.text
+    assert 'href="https://www.apache.org/licenses/LICENSE-2.0"' in terms_resp.text
+
+    # 2. Public Privacy Policy page renders without authentication
+    privacy_resp = client.get("/privacy-policy")
+    assert privacy_resp.status_code == 200
+    assert "text/html" in privacy_resp.headers["content-type"]
+    assert "Privacy Policy" in privacy_resp.text
+    assert "do not submit PHI" in privacy_resp.text
+    assert "Information We Collect" in privacy_resp.text
+    assert "Security Safeguards" in privacy_resp.text
+    assert "compliance@gosmart.health" in privacy_resp.text
+
+    # 3. Global footer includes Documentation, Terms of Use, Privacy Policy, and Apache 2.0 License link
+    for path in ("/", "/register", "/login", "/terms-of-use", "/privacy-policy"):
+        page = client.get(path, headers={"Accept": "text/html"})
+        assert page.status_code == 200, f"Expected 200 OK for {path}"
+        assert 'href="/terms-of-use"' in page.text
+        assert 'href="/privacy-policy"' in page.text
+        assert 'href="https://www.apache.org/licenses/LICENSE-2.0"' in page.text
+        assert "Apache 2.0 License" in page.text
+
+    # 4. Signup screen links to Terms of Use & Privacy Policy and enforces acceptance
+    reg_page = client.get("/register")
+    assert reg_page.status_code == 200
+    assert 'href="/terms-of-use"' in reg_page.text
+    assert 'href="/privacy-policy"' in reg_page.text
+    assert "not for clinical use" in reg_page.text
+
+    reg_csrf = _extract_csrf(reg_page.text)
+    no_terms = client.post(
+        "/register",
+        data={
+            "email": "no-terms@example.org",
+            "display_name": "No Terms User",
+            "password": "StrongPassword123!",
+            "password_confirm": "StrongPassword123!",
+            "csrf_token": reg_csrf,
+        },
+    )
+    assert no_terms.status_code == 400
+    assert "terms of use" in no_terms.text.lower()
+
+    # 5. Stylesheet includes legal page & footer link styling
+    css = client.get("/static/style.css")
+    assert css.status_code == 200
+    assert ".legal-doc" in css.text
+    assert ".footer-links" in css.text
