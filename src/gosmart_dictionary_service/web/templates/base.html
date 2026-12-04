@@ -70,10 +70,20 @@
   </main>
 
   <footer class="footer">
-    <span>
-      {{ app_name }} v{{ app_version }} · GoSmart Health Terminology &amp; Ontology Dictionary Service ·
-      <a href="https://gosmart.health/docs/gosmart-dictionary-service/" target="_blank" rel="noopener noreferrer">Documentation</a>
-    </span>
+    <div class="footer-inner">
+      <span>
+        {{ app_name }} v{{ app_version }} · GoSmart Health Terminology &amp; Ontology Dictionary Service
+      </span>
+      <nav class="footer-links" aria-label="Footer Navigation">
+        <a href="https://gosmart.health/docs/gosmart-dictionary-service/" target="_blank" rel="noopener noreferrer">Documentation</a>
+        <span aria-hidden="true">·</span>
+        <a href="/terms-of-use" class="{% if active_page == 'terms' %}active{% endif %}">Terms of Use</a>
+        <span aria-hidden="true">·</span>
+        <a href="/privacy-policy" class="{% if active_page == 'privacy' %}active{% endif %}">Privacy Policy</a>
+        <span aria-hidden="true">·</span>
+        <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache 2.0 License</a>
+      </nav>
+    </div>
   </footer>
 
   <script src="/static/portal.js" defer></script>

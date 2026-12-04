@@ -23,6 +23,7 @@ from gosmart_dictionary_service.model.llm_config import (
     DEFAULT_INFERENCE_CONFIG_TAG,
     LLM_Config,
     build_default_inference_llm_config,
+    resolve_provider_api_key,
 )
 from gosmart_dictionary_service.model.search import (
     MatchSource,
@@ -300,8 +301,6 @@ def _primary_source_label(match_sources: Sequence[MatchSource]) -> str:
         return "exact"
     if MatchSource.HYBRID in match_sources:
         return "hybrid"
-    if MatchSource.VECTOR in match_sources and MatchSource.FULLTEXT not in match_sources:
-        return "vector"
     if MatchSource.FULLTEXT in match_sources:
         return "fulltext"
     if match_sources:
@@ -560,7 +559,7 @@ class DictionaryChatService:
     def _get_or_create_genkit_client(self, config: LLM_Config) -> Tuple[Genkit, str]:
         """Build or reuse a Genkit client and canonical model reference for ``config``."""
         provider = config.provider.strip().lower()
-        resolved_key = config.resolve_api_key()
+        resolved_key = resolve_provider_api_key(config, self.settings)
         project_id = config.project_id or self.settings.VERTEX_AI_PROJECT_ID
         location = config.location or self.settings.VERTEX_AI_LOCATION
         fingerprint = config.client_fingerprint(resolved_api_key=resolved_key, fallback_project_id=project_id)

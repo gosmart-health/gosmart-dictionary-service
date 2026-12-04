@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+{% block title %}Terms of Use — {{ app_name }}{% endblock %}
+
+{% block content %}
+<article class="card legal-doc">
+  <header class="legal-header">
+    <h1>Terms of Use</h1>
+    <p class="muted legal-updated">Last Updated: December 04, 2026</p>
+  </header>
+
+  <div class="alert alert-warn legal-callout" role="note">
+    <strong>Technical Demonstration of Open-Source Software — Not for Clinical Use</strong>
+    <p>
+      <code>https://ds.gosmart.health</code> (GoSmart Health Dictionary Service) is provided as a
+      <strong>technical demonstration of open-source software to aid in software design and development</strong>.
+      It is <strong>strictly not for clinical use</strong>, must not be relied upon for patient care, and
+      contents served from this hosted demonstration may not be resold or proxied.
+    </p>
+  </div>
+
+  <section class="legal-section">
+    <h2>1. Agreement to Terms</h2>
+    <p>
+      Welcome to <a href="https://gosmart.health/" target="_blank" rel="noopener noreferrer">gosmart.health</a>
+      and the GoSmart Health Dictionary Service (<code>https://ds.gosmart.health</code>). By accessing our
+      platform, APIs, integrations, and services, you agree to comply with and be bound by these Terms of Use.
+      If you do not agree, please do not use our services.
+    </p>
+  </section>
+
+  <section class="legal-section">
+    <h2>2. Technical Demonstration of Open-Source Software</h2>
+    <p>
+      The hosted GoSmart Health Dictionary Service at <code>https://ds.gosmart.health</code> is operated as a
+      <strong>technical demonstration of open-source software to aid in software design and development</strong>,
+      including prototyping clinical terminology lookups, ontology graph traversal, DICOM standard exploration,
+      and REST or Model Context Protocol (MCP) integrations.
+    </p>
+    <p>
+      This demonstration environment is provided on an &ldquo;as-is&rdquo; and &ldquo;as-available&rdquo; basis
+      without uptime commitments, service-level agreements (SLAs), or production warranties. Demonstration data,
+      features, and usage quotas may be updated, reset, or discontinued at any time without notice.
+    </p>
+  </section>
+
+  <section class="legal-section">
+    <h2>3. Not for Clinical Use &amp; Medical Disclaimer</h2>
+    <p>
+      All information, tools, and content on this site are for informational purposes only. We do not provide
+      clinical diagnosis or medical advice. Always seek the advice of your physician or other qualified health
+      providers with any questions you may have regarding a medical condition.
+    </p>
+    <p>
+      <strong>Not for Clinical Use:</strong> This service is strictly intended for software engineering,
+      architecture evaluation, and development reference. You must not use outputs, code mappings, or
+      AI-generated responses from this service for clinical diagnosis, treatment, clinical decision support,
+      billing, or any live patient-care workflow. Do not submit Protected Health Information (PHI) or
+      patient-identifiable data to this service.
+    </p>
+  </section>
+
+  <section class="legal-section">
+    <h2>4. Prohibited Uses — No Resale, Proxying, or Commercial API Redistribution</h2>
+    <p>
+      <strong>Users are not permitted to resell, sublicense, or commercially redistribute contents hosted on
+      <code>https://ds.gosmart.health</code> by means of proxying, scraping, wrapping, or using its API,
+      MCP endpoints, or web portal.</strong>
+    </p>
+    <ul>
+      <li>
+        You may not proxy, mirror, or wrap requests to <code>https://ds.gosmart.health</code> (REST API,
+        MCP HTTP/SSE endpoints, or HTML portal) in order to offer a competing, commercial, or third-party
+        terminology lookup service.
+      </li>
+      <li>
+        You may not attempt to bypass authentication, rate limits, or usage quotas enforced on the hosted
+        demonstration service. GoSmart Health reserves the right to revoke API keys or suspend accounts that
+        violate these restrictions.
+      </li>
+      <li>
+        <strong>Self-Hosting Open-Source Code:</strong> The underlying GoSmart Dictionary Service software is
+        open source under the
+        <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache License 2.0</a>.
+        You are welcome to deploy and self-host the software on your own infrastructure in compliance with the
+        Apache License 2.0 and all applicable third-party terminology licenses.
+      </li>
+    </ul>
+  </section>
+
+  <section class="legal-section">
+    <h2>5. Intellectual Property &amp; Third-Party Terminology Attribution</h2>
+    <p>
+      Except for software explicitly released by us as open-source code under the
+      <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache License 2.0</a>,
+      all software, workflow designs, and content on this platform are the sole property of gosmart.health,
+      and protected by international intellectual property laws.
+    </p>
+    <p>
+      Clinical vocabularies and imaging standards indexed or referenced by this demonstration—including
+      SNOMED CT (SNOMED International), LOINC (Regenstrief Institute, Inc.), ICD-10-CM, UCUM, OHDSI Athena
+      vocabularies, and the DICOM Standard (NEMA/MITA)—remain the property of their respective copyright holders
+      and standards organizations. Users are responsible for complying with all applicable upstream attribution
+      and licensing requirements when using or self-hosting terminology datasets.
+    </p>
+  </section>
+
+  <section class="legal-section">
+    <h2>6. Limitation of Liability</h2>
+    <p>
+      In no event shall gosmart.health or its affiliates be liable for any damages arising out of the use or
+      inability to use our services, including data loss or clinical disruptions.
+    </p>
+  </section>
+
+  <section class="legal-section">
+    <h2>7. Contact Us</h2>
+    <p>
+      If you have any questions about these Terms of Use, please contact us at
+      <a href="mailto:compliance@gosmart.health">compliance@gosmart.health</a>.
+    </p>
+  </section>
+</article>
+{% endblock %}

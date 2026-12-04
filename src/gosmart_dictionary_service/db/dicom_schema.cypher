@@ -63,12 +63,24 @@ CREATE INDEX references_standard_id_idx IF NOT EXISTS FOR ()-[r:REFERENCES_STAND
 CREATE INDEX not_references_standard_id_idx IF NOT EXISTS FOR ()-[r:NOT_REFERENCES_STANDARD]-() ON (r.id);
 
 // -----------------------------------------------------------------------------
-// 4. Full-Text (Lucene) Indexes for Stage 1 Lexical Lookup
+// 4. Full-Text (Lucene) Indexes for Hybrid Lexical + Runtime Rerank Retrieval
 // -----------------------------------------------------------------------------
 CREATE FULLTEXT INDEX dicom_element_fulltext_idx IF NOT EXISTS
 FOR (n:DicomElement)
 ON EACH [n.name, n.keyword, n.tag, n.tag_hex, n.description];
 
 CREATE FULLTEXT INDEX dicom_structure_fulltext_idx IF NOT EXISTS
-FOR (n:DicomCIOD|DicomModule|DicomMacro|DicomSOPClass)
-ON EACH [n.name, n.description];
+FOR (n:DicomCIOD|DicomModule|DicomMacro|DicomSOPClass|DicomConfidentialityProfile)
+ON EACH [
+  n.name,
+  n.description,
+  n.ciod_id,
+  n.module_id,
+  n.macro_id,
+  n.sop_class_uid,
+  n.ciod_name,
+  n.modality,
+  n.tag,
+  n.attribute_id,
+  n.basic_profile
+];

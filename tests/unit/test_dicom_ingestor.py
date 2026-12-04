@@ -11,17 +11,13 @@ import pytest
 
 from gosmart_dictionary_service.__main__ import main as cli_main
 from gosmart_dictionary_service.actor.dicom_ingestion_actor import DicomIngestionActor
-from gosmart_dictionary_service.actor.embedding_actor import EmbeddingActor
 from gosmart_dictionary_service.ingestor.dicom_ingestor import (
     DicomIngesterService,
     DicomIngestionOptions,
-    extract_dicom_embedding_items,
     load_dicom_seed_bundle,
 )
 from gosmart_dictionary_service.model.actor_message import DicomCleanupMessage, DicomIngestMessage
-from gosmart_dictionary_service.model.llm_config import LLM_Config
 from gosmart_dictionary_service.model.result import STATUS_BAD_REQUEST, STATUS_OK
-from gosmart_dictionary_service.service.embedding_service import EmbeddingBatchReport, EmbeddingService
 from tests.conftest import make_test_settings
 
 
@@ -218,7 +214,7 @@ def write_synthetic_dicom_seed_dir(target_dir: Path) -> Path:
     return target_dir
 
 
-def test_load_dicom_seed_bundle_and_embedding_extraction(tmp_path: Path) -> None:
+def test_load_dicom_seed_bundle(tmp_path: Path) -> None:
     seed_dir = write_synthetic_dicom_seed_dir(tmp_path / "dicom_seed")
 
     bundle = load_dicom_seed_bundle(seed_dir, test_id="test_bundle", dedupe_reference_edges_per_owner=True)
@@ -245,37 +241,15 @@ def test_load_dicom_seed_bundle_and_embedding_extraction(tmp_path: Path) -> None
     bundle_no_dedupe = load_dicom_seed_bundle(seed_dir, test_id="test_bundle", dedupe_reference_edges_per_owner=False)
     assert len(bundle_no_dedupe.module_references_standard) == 3
 
-    # Contextual embedding items (Option A):
-    # Elements: 2 non-empty names (retired empty name skipped) = 2
-    # CIOD: 1 name + 1 desc = 2
-    # Modules: 2 names + 2 descs = 4
-    # Macros: 1 name + 1 desc = 2
-    # SOP: 1 name = 1
-    # Confidentiality profiles: 2 names = 2
-    # Total = 13
-    contextual_items = extract_dicom_embedding_items(bundle, contextual=True)
-    assert len(contextual_items) == 13
-    texts = [item.text for item in contextual_items]
-    assert "DICOM Element (0010,0010) PatientName: Patient's Name" in texts
-    assert "DICOM CIOD CT Image: Computed Tomography Image IOD." in texts
-    assert "DICOM Module: Image Plane" in texts
-    assert "DICOM SOP Class 1.2.840.10008.5.1.4.1.1.2 (CT Image): CT Image Storage" in texts
-
-    raw_items = extract_dicom_embedding_items(bundle, contextual=False)
-    assert len(raw_items) == 13
-    assert "Patient's Name" in [item.text for item in raw_items]
-
 
 def test_dicom_ingester_dry_run_and_batched_writes(tmp_path: Path) -> None:
     seed_dir = write_synthetic_dicom_seed_dir(tmp_path / "dicom_seed")
     mock_client = MagicMock()
     mock_sys = MagicMock()
-    mock_emb = MagicMock(spec=EmbeddingService)
 
     ingester = DicomIngesterService(
         client=mock_client,
         system_service=mock_sys,
-        embedding_service=mock_emb,
         settings=make_test_settings(),
     )
 
@@ -283,11 +257,9 @@ def test_dicom_ingester_dry_run_and_batched_writes(tmp_path: Path) -> None:
     assert dry_report.dry_run is True
     assert dry_report.node_counts["DicomElement"] == 3
     assert dry_report.relation_counts["USES_ELEMENT"] == 4
-    assert dry_report.embedding_candidates_count == 13
-    assert dry_report.embedding_report is None
     mock_client.execute_write_tx_sync.assert_not_called()
 
-    # Live-mocked batched write with batch_size=2 and compute_embeddings=True
+    # Live-mocked batched write with batch_size=2
     executed_queries: list[tuple[str, int]] = []
 
     def fake_write_tx(tx_fn):
@@ -304,16 +276,6 @@ def test_dicom_ingester_dry_run_and_batched_writes(tmp_path: Path) -> None:
         return tx_fn(tx)
 
     mock_client.execute_write_tx_sync.side_effect = fake_write_tx
-    mock_emb.embed_items_sync.return_value = EmbeddingBatchReport(
-        total_items=13,
-        embedded_count=13,
-        skipped_existing_count=0,
-        persisted_count=13,
-        model_tag="embedding-v1",
-        provider="ollama",
-        model="embeddinggemma-2:270m",
-        dimensions=768,
-    )
 
     report = ingester.ingest_sync(
         DicomIngestionOptions(
@@ -321,23 +283,19 @@ def test_dicom_ingester_dry_run_and_batched_writes(tmp_path: Path) -> None:
             batch_size=2,
             ensure_schema=False,
             bootstrap_system=True,
-            compute_embeddings=True,
             test_id="batch_test",
         )
     )
     assert report.dry_run is False
     assert sum(report.node_counts.values()) == 12
     assert sum(report.relation_counts.values()) == 12
-    assert report.embedding_report is not None
-    assert report.embedding_report.persisted_count == 13
     mock_sys.bootstrap_system_sync.assert_called_once()
-    mock_emb.embed_items_sync.assert_called_once()
     # Confirm batch chunking occurred (3 elements with batch_size=2 -> 2 batches of 2 and 1)
     element_batches = [size for q, size in executed_queries if "MERGE (n:DicomElement" in q]
     assert element_batches == [2, 1]
 
 
-def test_dicom_ingestion_actor_orchestrates_embedding_actor(tmp_path: Path) -> None:
+def test_dicom_ingestion_actor_ingest_and_cleanup(tmp_path: Path) -> None:
     seed_dir = write_synthetic_dicom_seed_dir(tmp_path / "dicom_seed")
     mock_client = MagicMock()
     mock_client.settings = make_test_settings()
@@ -354,52 +312,27 @@ def test_dicom_ingestion_actor_orchestrates_embedding_actor(tmp_path: Path) -> N
         return tx_fn(tx)
 
     mock_client.execute_write_tx_sync.side_effect = fake_write_tx
-    mock_session = MagicMock()
-    mock_session.run.return_value = []
-    mock_driver = MagicMock()
-    mock_driver.session.return_value.__enter__.return_value = mock_session
-    mock_client.get_sync_driver.return_value = mock_driver
-
-    mock_llm_svc = MagicMock()
-    mock_llm_svc.get_llm_config_by_tag_sync.return_value = LLM_Config(
-        tag="embedding-v1",
-        provider="ollama",
-        model="embeddinggemma-2:270m",
-        url="http://m5.local.:11434",
-        dimensions=4,
-    )
-    emb_service = EmbeddingService(
-        client=mock_client,
-        llm_config_service=mock_llm_svc,
-        settings=make_test_settings(),
-        embed_fn=lambda texts, _cfg: [[1.0, 2.0, 3.0, 4.0] for _ in texts],
-    )
     mock_sys = MagicMock()
     mock_sys.cleanup_test_data_sync.return_value = {"success": True, "total_deleted": 25, "message": "Cleaned 25"}
 
     ingester = DicomIngesterService(
         client=mock_client,
         system_service=mock_sys,
-        embedding_service=emb_service,
         settings=make_test_settings(),
     )
 
-    emb_actor = EmbeddingActor.start(service=emb_service)
-    ingest_actor = DicomIngestionActor.start(ingester=ingester, embedding_actor_ref=emb_actor)
+    ingest_actor = DicomIngestionActor.start(ingester=ingester)
     try:
         res = ingest_actor.ask(
             DicomIngestMessage(
                 source_dir=str(seed_dir),
                 ensure_schema=False,
-                compute_embeddings=True,
-                embedding_batch_size=5,
                 test_id="actor_flow",
             )
         )
         assert res.status == STATUS_OK
         assert res.value is not None
-        assert res.value.embedding_report is not None
-        assert res.value.embedding_report.persisted_count == 13
+        assert sum(res.value.node_counts.values()) == 12
 
         cleanup_res = ingest_actor.ask(DicomCleanupMessage(test_id="actor_flow"))
         assert cleanup_res.status == STATUS_OK
@@ -409,7 +342,6 @@ def test_dicom_ingestion_actor_orchestrates_embedding_actor(tmp_path: Path) -> N
         assert bad_res.status == STATUS_BAD_REQUEST
     finally:
         ingest_actor.stop()
-        emb_actor.stop()
 
 
 def test_cli_ingest_dicom_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -419,4 +351,3 @@ def test_cli_ingest_dicom_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[
     payload = json.loads(capsys.readouterr().out)
     assert payload["dry_run"] is True
     assert payload["node_counts"]["DicomElement"] == 3
-    assert payload["embedding_candidates_count"] == 13

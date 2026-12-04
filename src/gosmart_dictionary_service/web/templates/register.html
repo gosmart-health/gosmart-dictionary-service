@@ -7,6 +7,10 @@
   <h1>Create an Account</h1>
   <p class="muted">
     Register for self-service API keys and access to the grounded Dictionary AI Chat.
+    This site is a technical demonstration of open-source software for software design and
+    development &mdash; not for clinical use. Please review our
+    <a href="/terms-of-use" target="_blank" rel="noopener noreferrer">Terms of Use</a>
+    before registering.
   </p>
 
   {% if error %}
@@ -88,8 +92,11 @@
       <label class="checkbox-row" for="terms_accepted">
         <input id="terms_accepted" name="terms_accepted" type="checkbox" required>
         <span>
-          I accept the GoSmart Health Dictionary Service terms of use and standard
-          clinical/DICOM terminology attribution requirements.
+          I accept the GoSmart Health Dictionary Service
+          <a href="/terms-of-use" target="_blank" rel="noopener noreferrer">Terms of Use</a>
+          (including non-clinical demonstration use, no resale or API proxying, and standard
+          clinical/DICOM terminology attribution requirements) and acknowledge the
+          <a href="/privacy-policy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.
         </span>
       </label>
     </div>

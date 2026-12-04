@@ -61,7 +61,6 @@ class MatchSource(StrEnum):
 
     EXACT_CODE = "exact_code"
     FULLTEXT = "fulltext"
-    VECTOR = "vector"
     HYBRID = "hybrid"
     LLM_EXPANSION = "llm_expansion"
     IS_A_PARENT = "is_a_parent"
@@ -233,7 +232,7 @@ class SearchHit(BaseModel):
     entity_type: SearchEntityType = Field(..., description="Neo4j label of the matched entity")
     score: float = Field(..., description="Final combined ranking score")
     lexical_score: Optional[float] = Field(default=None, description="Raw or normalized Lucene BM25 score")
-    vector_score: Optional[float] = Field(default=None, description="Cosine similarity score in [-1.0, 1.0]")
+    vector_score: Optional[float] = Field(default=None, description="Runtime cosine similarity score in [-1.0, 1.0]")
     match_sources: List[MatchSource] = Field(
         default_factory=list,
         description="One or more provenance sources that surfaced this hit",

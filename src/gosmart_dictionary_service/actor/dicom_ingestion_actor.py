@@ -1,8 +1,8 @@
-"""Pykka ThreadingActor orchestrating DICOM dictionary ingestion and optional embedding dispatch."""
+"""Pykka ThreadingActor orchestrating DICOM dictionary ingestion and test-scoped cleanup."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 import pykka
 from pydantic import ValidationError
@@ -17,8 +17,6 @@ from gosmart_dictionary_service.ingestor.dicom_ingestor import (
 from gosmart_dictionary_service.model.actor_message import (
     DicomCleanupMessage,
     DicomIngestMessage,
-    EmbeddingBatchMessage,
-    EmbeddingItem,
 )
 from gosmart_dictionary_service.model.result import (
     STATUS_BAD_REQUEST,
@@ -26,43 +24,19 @@ from gosmart_dictionary_service.model.result import (
     STATUS_OK,
     Result,
 )
-from gosmart_dictionary_service.service.embedding_service import EmbeddingBatchReport
 
 logger = get_logger("gosmart_ds.actor.dicom_ingestion")
 
 
 class DicomIngestionActor(pykka.ThreadingActor):
-    """Background worker actor running DICOM JSON parsing, Neo4j ingestion, and embedding dispatch."""
+    """Background worker actor running DICOM JSON parsing and Neo4j ingestion."""
 
     def __init__(
         self,
         ingester: Optional[DicomIngesterService] = None,
-        embedding_actor_ref: Optional[pykka.ActorRef] = None,
     ) -> None:
         super().__init__()
         self._ingester = ingester or dicom_ingester_service
-        self._embedding_actor_ref = embedding_actor_ref
-
-    def _dispatch_embeddings_to_actor(
-        self,
-        items: List[EmbeddingItem],
-        options: DicomIngestionOptions,
-    ) -> EmbeddingBatchReport:
-        assert self._embedding_actor_ref is not None
-        msg = EmbeddingBatchMessage(
-            items=items,
-            tag=options.embedding_tag,
-            group_code=options.embedding_group_code,
-            group_name=options.embedding_group_name,
-            batch_size=options.embedding_batch_size,
-            skip_existing=options.skip_existing_embeddings,
-            test_id=options.test_id,
-            acted_by=options.acted_by,
-        )
-        res: Result[EmbeddingBatchReport] = self._embedding_actor_ref.ask(msg)
-        if res.status != STATUS_OK or res.value is None:
-            raise RuntimeError(f"EmbeddingActor failed (status={res.status}): {res.message}")
-        return res.value
 
     def on_receive(self, message: Any) -> Result[Any]:
         # Handle cleanup requests
@@ -130,17 +104,9 @@ class DicomIngestionActor(pykka.ThreadingActor):
                 include_references=ingest_req.include_references,
                 include_reference_edges=ingest_req.include_reference_edges,
                 dedupe_reference_edges_per_owner=ingest_req.dedupe_reference_edges_per_owner,
-                compute_embeddings=ingest_req.compute_embeddings,
-                embedding_tag=ingest_req.embedding_tag,
-                embedding_group_code=ingest_req.embedding_group_code,
-                embedding_group_name=ingest_req.embedding_group_name,
-                embedding_batch_size=ingest_req.embedding_batch_size,
-                skip_existing_embeddings=ingest_req.skip_existing_embeddings,
-                use_contextual_embedding_text=ingest_req.use_contextual_embedding_text,
                 dry_run=ingest_req.dry_run,
             )
-            callback = self._dispatch_embeddings_to_actor if self._embedding_actor_ref is not None else None
-            report: DicomIngestionReport = self._ingester.ingest_sync(options, embed_callback=callback)
+            report: DicomIngestionReport = self._ingester.ingest_sync(options)
             return Result(
                 status=STATUS_OK,
                 message=(

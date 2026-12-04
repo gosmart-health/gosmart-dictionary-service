@@ -6,7 +6,7 @@ This module provides:
 - ``ClinicalNLUService``: Full NLU pipeline backed by the trained ``gosmart-clinical-nlu``
   spaCy model bundle (``nlu_models/intent_models.zip``), dynamic Neo4j schema availability
   alerts, reverse-lookup query rewriting, and Genkit inference LLM phrase synthesis
-  (defaulting to Ollama ``gemma4:e2b`` via ``inference-v1``).
+  (defaulting to Google AI ``gemini-3.1-flash-lite`` via ``inference-v1``).
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from gosmart_dictionary_service.model.llm_config import (
     DEFAULT_INFERENCE_CONFIG_TAG,
     LLM_Config,
     build_default_inference_llm_config,
+    resolve_provider_api_key,
 )
 from gosmart_dictionary_service.model.search import (
     DICOM_ENTITY_TYPES,
@@ -1316,7 +1317,7 @@ class ClinicalNLUService:
         return rewritten
 
     # -------------------------------------------------------------------------
-    # Genkit LLM Alternate Phrase Synthesis (gemma4:e2b via inference-v1)
+    # Genkit LLM Alternate Phrase Synthesis (gemini-3.1-flash-lite via inference-v1)
     # -------------------------------------------------------------------------
 
     async def _resolve_inference_config(self) -> LLM_Config:
@@ -1335,7 +1336,7 @@ class ClinicalNLUService:
 
     def _get_or_create_genkit_client(self, config: LLM_Config) -> Tuple[Genkit, str]:
         provider = config.provider.strip().lower()
-        resolved_key = config.resolve_api_key()
+        resolved_key = resolve_provider_api_key(config, self.settings)
         project_id = config.project_id or self.settings.VERTEX_AI_PROJECT_ID
         location = config.location or self.settings.VERTEX_AI_LOCATION
         fingerprint = config.client_fingerprint(resolved_api_key=resolved_key, fallback_project_id=project_id)

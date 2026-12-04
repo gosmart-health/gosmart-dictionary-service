@@ -20,6 +20,7 @@ _password_hasher = PasswordHasher()
 _ENV_VAR_EXACT_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
 _ENV_VAR_SUB_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _FERNET_PREFIX = "enc:fernet:"
+_GOOGLE_AI_KEY_ENV_ALIASES = frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY"})
 
 
 def hash_password(password: str) -> str:
@@ -150,12 +151,16 @@ def encrypt_llm_api_key(raw_value: Optional[str], encryption_key: Optional[str] 
 
 
 def _lookup_env_or_settings(var_name: str) -> Optional[str]:
-    """Resolve an env var from ``os.environ`` first, falling back to ``Settings`` for ``GOSMART_DS_*``."""
+    """Resolve an env var from ``os.environ`` first, falling back to ``Settings``."""
     resolved = os.environ.get(var_name)
     if resolved is not None and resolved.strip():
         return resolved.strip()
+    attr_name: Optional[str] = None
     if var_name.startswith("GOSMART_DS_"):
         attr_name = var_name.removeprefix("GOSMART_DS_")
+    elif var_name in _GOOGLE_AI_KEY_ENV_ALIASES:
+        attr_name = "GOOGLE_AI_API_KEY"
+    if attr_name is not None:
         settings_val = getattr(get_settings(), attr_name, None)
         if settings_val is not None:
             raw = settings_val.get_secret_value() if hasattr(settings_val, "get_secret_value") else str(settings_val)
@@ -168,7 +173,7 @@ def resolve_llm_api_key(stored_value: Optional[str], encryption_key: Optional[st
     """Resolve a stored LLM_Config api_key into a runtime credential.
 
     Decrypts `enc:fernet:...` payloads and expands `${ENV_VAR}` placeholders from
-    `os.environ` (or `.env`-loaded `Settings` for `GOSMART_DS_*` variables).
+    `os.environ` (or `.env`-loaded `Settings` for `GOSMART_DS_*` / Gemini key variables).
     """
     if not stored_value or not stored_value.strip():
         return ""

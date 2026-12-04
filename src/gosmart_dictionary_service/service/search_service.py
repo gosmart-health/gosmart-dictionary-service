@@ -7,12 +7,13 @@ import math
 import re
 import threading
 import time
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from typing import Any, Dict, List, LiteralString, Optional, Set, Tuple, TypeVar
 
 from gosmart_dictionary_service.core.config import Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
+from gosmart_dictionary_service.model.embedding import EmbeddingTaskType
 from gosmart_dictionary_service.model.llm_config import DEFAULT_EMBEDDING_CONFIG_TAG
 from gosmart_dictionary_service.model.search import (
     DEFAULT_UNIFIED_ENTITY_TYPES,
@@ -45,6 +46,16 @@ from gosmart_dictionary_service.service.system_service import DEFAULT_GROUP_CODE
 logger = get_logger("gosmart_ds.search")
 
 _T = TypeVar("_T")
+
+_DICOM_STRUCTURAL_LABELS: frozenset[str] = frozenset(
+    {
+        "DicomCIOD",
+        "DicomModule",
+        "DicomMacro",
+        "DicomSOPClass",
+        "DicomConfidentialityProfile",
+    }
+)
 
 # Lucene reserved special characters requiring escaping
 _LUCENE_SPECIAL_RE = re.compile(r'([+\-!(){}\[\]^"~*?:\\/]|&&|\|\|)')
@@ -645,47 +656,22 @@ WHERE (($test_id IS NULL AND n.test_id IS NULL) OR ($test_id IS NOT NULL AND n.t
   AND any(lbl IN labels(n) WHERE lbl IN $labels)
 RETURN n.id AS id,
        head([lbl IN labels(n) WHERE lbl IN $labels]) AS entity_type,
-       coalesce(n.sop_class_uid, n.ciod_id, n.module_id, n.macro_id, n.id) AS code,
+       coalesce(n.sop_class_uid, n.ciod_id, n.module_id, n.macro_id, n.attribute_id, n.id) AS code,
+       n.sop_class_uid AS sop_class_uid,
+       n.ciod_id AS ciod_id,
+       n.module_id AS module_id,
+       n.macro_id AS macro_id,
+       n.attribute_id AS attribute_id,
+       n.tag AS tag,
+       n.basic_profile AS basic_profile,
        n.name AS name,
        n.description AS description,
        n.ciod_name AS ciod_name,
+       properties(n)['modality'] AS modality,
+       n.link_to_standard AS link_to_standard,
        coalesce(n.system_uri, '') AS system_uri,
        score AS lexical_score
 ORDER BY lexical_score DESC
-LIMIT $limit
-"""
-
-_DICOM_VECTOR_SEARCH_CYPHER: LiteralString = """
-MATCH (emb:Embedding)
-SEARCH emb IN (
-    VECTOR INDEX embedding_vector_idx
-    FOR $query_vec
-    LIMIT $fetch_k
-) SCORE AS score
-WHERE (($test_id IS NULL AND emb.test_id IS NULL) OR ($test_id IS NOT NULL AND emb.test_id = $test_id))
-  AND emb.modelTag = $model_tag
-MATCH (emb)-[:EMBEDS]->(n)
-WHERE (($test_id IS NULL AND n.test_id IS NULL) OR ($test_id IS NOT NULL AND n.test_id = $test_id))
-  AND any(lbl IN labels(n) WHERE lbl IN $labels)
-  AND (NOT $valid_only OR coalesce(n.is_retired, false) = false)
-WITH n, max(score) AS vector_score
-RETURN n.id AS id,
-       head([lbl IN labels(n) WHERE lbl IN $labels]) AS entity_type,
-       n.tag AS tag,
-       n.tag_hex AS tag_hex,
-       n.keyword AS keyword,
-       coalesce(n.sop_class_uid, n.ciod_id, n.module_id, n.macro_id, n.attribute_id, n.tag_hex, n.id) AS code,
-       n.name AS name,
-       n.vr AS vr,
-       n.vm AS vm,
-       coalesce(n.is_retired, false) AS is_retired,
-       n.description AS description,
-       n.ciod_name AS ciod_name,
-       n.basic_profile AS basic_profile,
-       coalesce(n.system_uri, '') AS system_uri,
-       n.coding_macro AS coding_macro,
-       vector_score
-ORDER BY vector_score DESC
 LIMIT $limit
 """
 
@@ -894,6 +880,73 @@ def _build_candidate_embedding_text(row: Dict[str, Any], attrs: Sequence[str]) -
     if attrs:
         parts.append("Attributes: " + "; ".join(attrs[:4]))
     return " | ".join(parts)
+
+
+def _build_dicom_candidate_embedding_text(row: Dict[str, Any]) -> str:
+    """Build contextualized runtime embedding text for any DICOM dictionary node."""
+    entity_type = str(row.get("entity_type") or SearchEntityType.DICOM_ELEMENT.value)
+    name = str(row.get("name") or "").strip()
+    desc = " ".join(str(row.get("description") or "").split())[:360]
+
+    if entity_type == SearchEntityType.DICOM_ELEMENT.value:
+        tag = row.get("tag") or row.get("tag_hex") or row.get("code") or ""
+        keyword = row.get("keyword") or ""
+        vr = row.get("vr") or ""
+        vr_part = f" [{vr}]" if vr else ""
+        head = f"DICOM Element {tag} {keyword}{vr_part}: {name}".strip()
+        return f"{head} | {desc}" if desc else head
+
+    if entity_type == SearchEntityType.DICOM_SOP_CLASS.value:
+        uid = row.get("sop_class_uid") or row.get("code") or ""
+        ctx_items = [
+            str(p)
+            for p in (
+                row.get("ciod_name"),
+                f"Modality {row['modality']}" if row.get("modality") else None,
+            )
+            if p
+        ]
+        ctx = f" ({', '.join(ctx_items)})" if ctx_items else ""
+        head = f"DICOM SOP Class {uid}{ctx}: {name}".strip()
+        return f"{head} | {desc}" if desc else head
+
+    if entity_type == SearchEntityType.DICOM_CIOD.value:
+        cid = row.get("ciod_id") or row.get("code") or ""
+        ctx_items = [
+            str(p)
+            for p in (
+                cid,
+                f"Modality {row['modality']}" if row.get("modality") else None,
+            )
+            if p
+        ]
+        ctx = f" ({', '.join(ctx_items)})" if ctx_items else ""
+        head = f"DICOM CIOD{ctx}: {name}".strip()
+        return f"{head} | {desc}" if desc else head
+
+    if entity_type == SearchEntityType.DICOM_MODULE.value:
+        mid = row.get("module_id") or row.get("code") or ""
+        ctx = f" ({mid})" if mid else ""
+        head = f"DICOM Module{ctx}: {name}".strip()
+        return f"{head} | {desc}" if desc else head
+
+    if entity_type == SearchEntityType.DICOM_MACRO.value:
+        mac_id = row.get("macro_id") or row.get("code") or ""
+        ctx = f" ({mac_id})" if mac_id else ""
+        head = f"DICOM Macro{ctx}: {name}".strip()
+        return f"{head} | {desc}" if desc else head
+
+    if entity_type == SearchEntityType.DICOM_CONFIDENTIALITY_PROFILE.value:
+        tag = row.get("tag") or ""
+        attr_id = row.get("attribute_id") or row.get("code") or ""
+        bp = row.get("basic_profile") or ""
+        id_part = f" [{attr_id}]" if attr_id else ""
+        bp_part = f" (Basic Profile {bp})" if bp else ""
+        return f"DICOM PS3.15 Confidentiality Profile {tag}{id_part}{bp_part}: {name}".strip()
+
+    code = row.get("code") or ""
+    head = f"DICOM {entity_type} ({code}): {name}".strip()
+    return f"{head} | {desc}" if desc else head
 
 
 def _run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
@@ -1803,13 +1856,17 @@ class SearchService:
 
         # Pre-batch phrase embeddings when running multiple phrases so we avoid N separate HTTP calls
         phrase_vec_map: Dict[str, List[float]] = {}
-        candidate_vec_cache: Optional[Dict[str, List[float]]] = None
-        if rerank_with_embeddings and len(weighted_phrases) > 1:
+        candidate_vec_cache: Optional[Dict[str, List[float]]] = {} if rerank_with_embeddings else None
+        if rerank_with_embeddings and (len(weighted_phrases) > 1 or (clinical_requested and bool(dicom_labels))):
             phrase_texts = [p[0] for p in weighted_phrases]
-            vecs = await self._safe_embed_texts(phrase_texts, embedding_tag=embedding_tag, warnings=warnings)
+            vecs = await self._safe_embed_texts(
+                phrase_texts,
+                embedding_tag=embedding_tag,
+                warnings=warnings,
+                task_type="RETRIEVAL_QUERY",
+            )
             if vecs is not None and len(vecs) == len(phrase_texts):
                 phrase_vec_map = {txt: vec for txt, vec in zip(phrase_texts, vecs)}
-                candidate_vec_cache = {}
 
         per_phrase_limit = max(limit * 2, 15)
         best_hit_by_id: Dict[str, SearchHit] = {}
@@ -1852,6 +1909,7 @@ class SearchService:
                     test_id=test_id,
                     warnings=warnings,
                     precomputed_query_vec=q_vec,
+                    candidate_vec_cache=candidate_vec_cache,
                 )
                 phrase_results.extend(d_hits)
 
@@ -2020,6 +2078,95 @@ class SearchService:
 
         return hits[:limit]
 
+    async def _rerank_candidates_in_memory(
+        self,
+        *,
+        query_text: str,
+        candidates: Dict[str, Dict[str, Any]],
+        candidate_text_fn: Callable[[str, Dict[str, Any]], str],
+        embedding_tag: str,
+        warnings: List[str],
+        precomputed_query_vec: Optional[List[float]] = None,
+        candidate_vec_cache: Optional[Dict[str, List[float]]] = None,
+    ) -> Dict[str, float]:
+        """Compute runtime vector cosine similarity scores in memory over a Lucene candidate pool."""
+        if not candidates:
+            return {}
+
+        candidate_ids = list(candidates.keys())
+        missing_ids = (
+            [cid for cid in candidate_ids if cid not in candidate_vec_cache]
+            if candidate_vec_cache is not None
+            else candidate_ids
+        )
+
+        vector_scores: Dict[str, float] = {}
+        if precomputed_query_vec is not None:
+            q_vec: List[float] = precomputed_query_vec
+            embed_ok = True
+            if missing_ids:
+                missing_texts = [candidate_text_fn(cid, candidates[cid]) for cid in missing_ids]
+                missing_vecs = await self._safe_embed_texts(
+                    missing_texts,
+                    embedding_tag=embedding_tag,
+                    warnings=warnings,
+                    task_type="RETRIEVAL_DOCUMENT",
+                )
+                if missing_vecs is not None and len(missing_vecs) == len(missing_ids):
+                    for cid, cvec in zip(missing_ids, missing_vecs):
+                        if candidate_vec_cache is not None:
+                            candidate_vec_cache[cid] = cvec
+                        vector_scores[cid] = cosine_similarity(q_vec, cvec)
+                else:
+                    embed_ok = False
+            if embed_ok and candidate_vec_cache is not None:
+                for cid in candidate_ids:
+                    if cid not in vector_scores and cid in candidate_vec_cache:
+                        vector_scores[cid] = cosine_similarity(q_vec, candidate_vec_cache[cid])
+        else:
+            missing_texts = [candidate_text_fn(cid, candidates[cid]) for cid in missing_ids]
+            if missing_texts:
+                q_vecs, missing_vecs = await asyncio.gather(
+                    self._safe_embed_texts(
+                        [query_text],
+                        embedding_tag=embedding_tag,
+                        warnings=warnings,
+                        task_type="RETRIEVAL_QUERY",
+                    ),
+                    self._safe_embed_texts(
+                        missing_texts,
+                        embedding_tag=embedding_tag,
+                        warnings=warnings,
+                        task_type="RETRIEVAL_DOCUMENT",
+                    ),
+                )
+            else:
+                q_vecs = await self._safe_embed_texts(
+                    [query_text],
+                    embedding_tag=embedding_tag,
+                    warnings=warnings,
+                    task_type="RETRIEVAL_QUERY",
+                )
+                missing_vecs = []
+
+            if (
+                q_vecs is not None
+                and len(q_vecs) == 1
+                and missing_vecs is not None
+                and len(missing_vecs) == len(missing_ids)
+            ):
+                q_vec_single = q_vecs[0]
+                for cid, cand_vec in zip(missing_ids, missing_vecs):
+                    if candidate_vec_cache is not None:
+                        candidate_vec_cache[cid] = cand_vec
+                    vector_scores[cid] = cosine_similarity(q_vec_single, cand_vec)
+                if candidate_vec_cache is not None:
+                    for cid in candidate_ids:
+                        if cid not in vector_scores and cid in candidate_vec_cache:
+                            vector_scores[cid] = cosine_similarity(q_vec_single, candidate_vec_cache[cid])
+
+        return vector_scores
+
     async def _search_clinical(
         self,
         *,
@@ -2117,47 +2264,17 @@ class SearchService:
                 )
                 attrs_by_id = {str(r["id"]): [a for a in (r.get("attrs") or []) if a] for r in attr_rows}
 
-            if precomputed_query_vec is not None:
-                query_vec: Optional[List[float]] = precomputed_query_vec
-                if missing_ids:
-                    missing_texts = [
-                        _build_candidate_embedding_text(candidates[cid], attrs_by_id.get(cid, []))
-                        for cid in missing_ids
-                    ]
-                    missing_vecs = await self._safe_embed_texts(
-                        missing_texts,
-                        embedding_tag=embedding_tag,
-                        warnings=warnings,
-                    )
-                    if missing_vecs is not None and len(missing_vecs) == len(missing_ids):
-                        for cid, cvec in zip(missing_ids, missing_vecs):
-                            if candidate_vec_cache is not None:
-                                candidate_vec_cache[cid] = cvec
-                            vector_scores[cid] = cosine_similarity(query_vec, cvec)
-                            sources[cid].add(MatchSource.HYBRID)
-                    else:
-                        query_vec = None
-                if query_vec is not None and candidate_vec_cache is not None:
-                    for cid in candidate_ids:
-                        if cid not in vector_scores and cid in candidate_vec_cache:
-                            vector_scores[cid] = cosine_similarity(query_vec, candidate_vec_cache[cid])
-                            sources[cid].add(MatchSource.HYBRID)
-            else:
-                candidate_texts = [
-                    _build_candidate_embedding_text(candidates[cid], attrs_by_id.get(cid, [])) for cid in candidate_ids
-                ]
-                vectors = await self._safe_embed_texts(
-                    [query_text, *candidate_texts],
-                    embedding_tag=embedding_tag,
-                    warnings=warnings,
-                )
-                if vectors is not None and len(vectors) == len(candidate_ids) + 1:
-                    q_vec_single = vectors[0]
-                    for cid, cand_vec in zip(candidate_ids, vectors[1:]):
-                        if candidate_vec_cache is not None:
-                            candidate_vec_cache[cid] = cand_vec
-                        vector_scores[cid] = cosine_similarity(q_vec_single, cand_vec)
-                        sources[cid].add(MatchSource.HYBRID)
+            vector_scores = await self._rerank_candidates_in_memory(
+                query_text=query_text,
+                candidates=candidates,
+                candidate_text_fn=lambda cid, row: _build_candidate_embedding_text(row, attrs_by_id.get(cid, [])),
+                embedding_tag=embedding_tag,
+                warnings=warnings,
+                precomputed_query_vec=precomputed_query_vec,
+                candidate_vec_cache=candidate_vec_cache,
+            )
+            for cid in vector_scores:
+                sources[cid].add(MatchSource.HYBRID)
 
         # Compute final fused scores
         hits: List[SearchHit] = []
@@ -2169,7 +2286,7 @@ class SearchService:
             vec_score = vector_scores.get(cid)
 
             if vec_score is not None:
-                final_score = 0.62 * vec_score + 0.25 * norm_lex + 0.10 * conv_boost + std_boost
+                final_score = 0.62 * max(0.0, vec_score) + 0.25 * norm_lex + 0.10 * conv_boost + std_boost
             else:
                 final_score = 0.72 * norm_lex + 0.25 * conv_boost + std_boost
 
@@ -2198,125 +2315,109 @@ class SearchService:
         test_id: Optional[str],
         warnings: List[str],
         precomputed_query_vec: Optional[List[float]] = None,
+        candidate_vec_cache: Optional[Dict[str, List[float]]] = None,
     ) -> List[SearchHit]:
         lucene_query = build_lucene_query(query_text)
-        labels = [et.value for et in entity_types]
-        fetch_limit = max(limit * 3, 25)
-
-        rows_by_id: Dict[str, Dict[str, Any]] = {}
-        lex_ranks: Dict[str, int] = {}
-        lex_scores: Dict[str, float] = {}
-        vec_ranks: Dict[str, int] = {}
-        vec_scores: Dict[str, float] = {}
-
-        # 1) Lexical retrieval over DICOM full-text indexes
-        if lucene_query:
-            if SearchEntityType.DICOM_ELEMENT in entity_types:
-                elem_index_limit = _compute_fulltext_index_limit(
-                    fetch_limit,
-                    test_id=test_id,
-                )
-                elem_rows = await self.client.execute_query(
-                    _DICOM_ELEMENT_FULLTEXT_CYPHER,
-                    {
-                        "lucene_query": lucene_query,
-                        "index_limit": elem_index_limit,
-                        "valid_only": valid_only,
-                        "limit": fetch_limit,
-                        "test_id": test_id,
-                    },
-                )
-                for rank, row in enumerate(elem_rows, start=1):
-                    nid = str(row["id"])
-                    rows_by_id[nid] = row
-                    lex_ranks[nid] = rank
-                    lex_scores[nid] = float(row.get("lexical_score") or 0.0)
-
-            struct_labels = [
-                lbl for lbl in labels if lbl in {"DicomCIOD", "DicomModule", "DicomMacro", "DicomSOPClass"}
-            ]
-            if struct_labels:
-                struct_index_limit = _compute_fulltext_index_limit(
-                    fetch_limit,
-                    has_filters=len(struct_labels) < 4,
-                    test_id=test_id,
-                )
-                struct_rows = await self.client.execute_query(
-                    _DICOM_STRUCTURE_FULLTEXT_CYPHER,
-                    {
-                        "lucene_query": lucene_query,
-                        "index_limit": struct_index_limit,
-                        "labels": struct_labels,
-                        "limit": fetch_limit,
-                        "test_id": test_id,
-                    },
-                )
-                for rank, row in enumerate(struct_rows, start=1):
-                    nid = str(row["id"])
-                    rows_by_id.setdefault(nid, row)
-                    if nid not in lex_ranks or rank < lex_ranks[nid]:
-                        lex_ranks[nid] = rank
-                        lex_scores[nid] = float(row.get("lexical_score") or 0.0)
-
-        # 2) Precomputed HNSW Vector Index retrieval (embedding_vector_idx)
-        if rerank_with_embeddings:
-            query_vec = precomputed_query_vec
-            if query_vec is None:
-                vectors = await self._safe_embed_texts([query_text], embedding_tag=embedding_tag, warnings=warnings)
-                if vectors is not None and vectors:
-                    query_vec = vectors[0]
-            if query_vec is not None:
-                vec_rows = await self.client.execute_query(
-                    _DICOM_VECTOR_SEARCH_CYPHER,
-                    {
-                        "fetch_k": max(limit * 6, 48),
-                        "query_vec": query_vec,
-                        "model_tag": embedding_tag,
-                        "labels": labels,
-                        "valid_only": valid_only,
-                        "limit": fetch_limit,
-                        "test_id": test_id,
-                    },
-                )
-                for rank, row in enumerate(vec_rows, start=1):
-                    nid = str(row["id"])
-                    rows_by_id.setdefault(nid, row)
-                    vec_ranks[nid] = rank
-                    vec_scores[nid] = float(row.get("vector_score") or 0.0)
-
-        if not rows_by_id:
+        if not lucene_query:
             return []
 
-        max_lex = max(lex_scores.values(), default=1.0) or 1.0
-        hits: List[SearchHit] = []
-        for nid, row in rows_by_id.items():
-            raw_lex = lex_scores.get(nid)
-            v_score = vec_scores.get(nid)
-            norm_lex = (raw_lex / max_lex) if raw_lex is not None else 0.0
+        labels = [et.value for et in entity_types]
+        fetch_limit = max(limit * 4, 30) if rerank_with_embeddings else max(limit * 3, 25)
 
-            match_sources: List[MatchSource] = []
-            if raw_lex is not None:
-                match_sources.append(MatchSource.FULLTEXT)
-            if v_score is not None:
-                match_sources.append(MatchSource.VECTOR)
-            if raw_lex is not None and v_score is not None:
-                match_sources.append(MatchSource.HYBRID)
+        candidates: Dict[str, Dict[str, Any]] = {}
+        lex_scores: Dict[str, float] = {}
+        sources: Dict[str, Set[MatchSource]] = {}
+
+        # 1) Lexical retrieval over DICOM Lucene full-text indexes
+        if SearchEntityType.DICOM_ELEMENT in entity_types:
+            elem_index_limit = _compute_fulltext_index_limit(
+                fetch_limit,
+                test_id=test_id,
+            )
+            elem_rows = await self.client.execute_query(
+                _DICOM_ELEMENT_FULLTEXT_CYPHER,
+                {
+                    "lucene_query": lucene_query,
+                    "index_limit": elem_index_limit,
+                    "valid_only": valid_only,
+                    "limit": fetch_limit,
+                    "test_id": test_id,
+                },
+            )
+            for row in elem_rows:
+                nid = str(row["id"])
+                candidates[nid] = row
+                lex_scores[nid] = float(row.get("lexical_score") or 0.0)
+                sources[nid] = {MatchSource.FULLTEXT}
+
+        struct_labels = [lbl for lbl in labels if lbl in _DICOM_STRUCTURAL_LABELS]
+        if struct_labels:
+            struct_index_limit = _compute_fulltext_index_limit(
+                fetch_limit,
+                has_filters=len(struct_labels) < len(_DICOM_STRUCTURAL_LABELS),
+                test_id=test_id,
+            )
+            struct_rows = await self.client.execute_query(
+                _DICOM_STRUCTURE_FULLTEXT_CYPHER,
+                {
+                    "lucene_query": lucene_query,
+                    "index_limit": struct_index_limit,
+                    "labels": struct_labels,
+                    "limit": fetch_limit,
+                    "test_id": test_id,
+                },
+            )
+            for row in struct_rows:
+                nid = str(row["id"])
+                candidates.setdefault(nid, row)
+                lex_scores[nid] = max(lex_scores.get(nid, 0.0), float(row.get("lexical_score") or 0.0))
+                sources.setdefault(nid, set()).add(MatchSource.FULLTEXT)
+
+        if not candidates:
+            return []
+
+        # 2) Runtime local in-memory vector reranking (shared with Clinical search)
+        vec_scores: Dict[str, float] = {}
+        if rerank_with_embeddings:
+            vec_scores = await self._rerank_candidates_in_memory(
+                query_text=query_text,
+                candidates=candidates,
+                candidate_text_fn=lambda _cid, row: _build_dicom_candidate_embedding_text(row),
+                embedding_tag=embedding_tag,
+                warnings=warnings,
+                precomputed_query_vec=precomputed_query_vec,
+                candidate_vec_cache=candidate_vec_cache,
+            )
+            for nid in vec_scores:
+                sources[nid].add(MatchSource.HYBRID)
+
+        max_lex = max(lex_scores.values(), default=1.0) or 1.0
+        norm_query_compact = "".join(query_text.strip().lower().split())
+        hits: List[SearchHit] = []
+        for nid, row in candidates.items():
+            raw_lex = lex_scores.get(nid, 0.0)
+            v_score = vec_scores.get(nid)
+            norm_lex = (raw_lex / max_lex) if max_lex > 0 else 0.0
+
+            kw_bonus = 0.0
+            if norm_query_compact:
+                for exact_field in (row.get("keyword"), row.get("name"), row.get("tag_hex"), row.get("code")):
+                    if exact_field and "".join(str(exact_field).strip().lower().split()) == norm_query_compact:
+                        kw_bonus = 0.05
+                        break
 
             # Scale score to [0, 1] comparable with Clinical hits
-            if v_score is not None and raw_lex is not None:
-                rrf_bonus = (1.0 / (20 + lex_ranks[nid])) + (1.0 / (20 + vec_ranks[nid]))
-                score = 0.65 * v_score + 0.25 * norm_lex + min(rrf_bonus * 2.0, 0.10)
-            elif v_score is not None:
-                score = 0.85 * v_score
+            if v_score is not None:
+                score = min(0.99, 0.65 * max(0.0, v_score) + 0.35 * norm_lex + kw_bonus)
             else:
-                score = 0.72 * norm_lex
+                score = min(0.99, 0.72 * norm_lex + kw_bonus)
 
             hits.append(
                 _build_dicom_hit(
                     row,
                     score=round(score, 4),
-                    match_sources=match_sources,
-                    lexical_score=raw_lex,
+                    match_sources=sorted(sources[nid], key=lambda s: s.value),
+                    lexical_score=raw_lex if raw_lex > 0 else None,
                     vector_score=v_score,
                 )
             )
@@ -2337,13 +2438,28 @@ class SearchService:
             f"({r.relationship_id}) {' '.join(r.shared_axes)}".strip()
             for r in related
         ]
-        vectors = await self._safe_embed_texts([modifier_text, *texts], embedding_tag=embedding_tag, warnings=warnings)
-        if vectors is None or len(vectors) != len(related) + 1:
+        if not related:
+            return related
+        q_vecs, cand_vecs = await asyncio.gather(
+            self._safe_embed_texts(
+                [modifier_text],
+                embedding_tag=embedding_tag,
+                warnings=warnings,
+                task_type="RETRIEVAL_QUERY",
+            ),
+            self._safe_embed_texts(
+                texts,
+                embedding_tag=embedding_tag,
+                warnings=warnings,
+                task_type="RETRIEVAL_DOCUMENT",
+            ),
+        )
+        if q_vecs is None or len(q_vecs) != 1 or cand_vecs is None or len(cand_vecs) != len(related):
             return related
 
-        q_vec = vectors[0]
+        q_vec = q_vecs[0]
         reranked: List[RelatedConceptHit] = []
-        for item, vec in zip(related, vectors[1:]):
+        for item, vec in zip(related, cand_vecs):
             sim = cosine_similarity(q_vec, vec)
             blended = round(0.70 * sim + 0.30 * item.score, 4)
             reranked.append(item.model_copy(update={"score": blended}))
@@ -2356,6 +2472,7 @@ class SearchService:
         *,
         embedding_tag: str,
         warnings: List[str],
+        task_type: EmbeddingTaskType = "RETRIEVAL_DOCUMENT",
     ) -> Optional[List[List[float]]]:
         try:
             embed_cfg = await self.llm_config_service.get_llm_config_by_tag(
@@ -2367,7 +2484,7 @@ class SearchService:
                 if msg not in warnings:
                     warnings.append(msg)
                 return None
-            return await self.embedding_service.compute_vectors(texts, embed_cfg)
+            return await self.embedding_service.compute_vectors(texts, embed_cfg, task_type=task_type)
         except Exception as exc:
             logger.warning("search_embedding_fallback", tag=embedding_tag, error=str(exc))
             msg = f"Embedding provider unavailable ({exc.__class__.__name__}); falling back to lexical/graph ranking."

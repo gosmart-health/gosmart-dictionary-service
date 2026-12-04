@@ -886,3 +886,269 @@ def test_web_portal_quota_badge_local_time_attributes_and_429_banners(
     assert "formatEpochToLocalTime" in js.text
     assert "showQuotaExceededBanner" in js.text
     assert "hydrateAllLocalTimestamps" in js.text
+
+
+def test_legal_pages_footer_links_and_signup_terms_reference(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_services(monkeypatch, dev_mode=True)
+
+    # 1. Public Terms of Use page renders without authentication
+    terms_resp = client.get("/terms-of-use")
+    assert terms_resp.status_code == 200
+    assert "text/html" in terms_resp.headers["content-type"]
+    assert "Terms of Use" in terms_resp.text
+    assert (
+        "technical demonstration of open-source software to aid in software design and development" in terms_resp.text
+    )
+    assert "Not for Clinical Use" in terms_resp.text
+    assert "https://ds.gosmart.health" in terms_resp.text
+    assert "resell" in terms_resp.text
+    assert "proxying" in terms_resp.text
+    assert "SNOMED CT" in terms_resp.text
+    assert "compliance@gosmart.health" in terms_resp.text
+    assert 'href="https://www.apache.org/licenses/LICENSE-2.0"' in terms_resp.text
+
+    # 2. Public Privacy Policy page renders without authentication
+    privacy_resp = client.get("/privacy-policy")
+    assert privacy_resp.status_code == 200
+    assert "text/html" in privacy_resp.headers["content-type"]
+    assert "Privacy Policy" in privacy_resp.text
+    assert "do not submit PHI" in privacy_resp.text
+    assert "Information We Collect" in privacy_resp.text
+    assert "Security Safeguards" in privacy_resp.text
+    assert "compliance@gosmart.health" in privacy_resp.text
+
+    # 3. Global footer includes Documentation, Terms of Use, Privacy Policy, and Apache 2.0 License link
+    for path in ("/", "/register", "/login", "/terms-of-use", "/privacy-policy"):
+        page = client.get(path, headers={"Accept": "text/html"})
+        assert page.status_code == 200, f"Expected 200 OK for {path}"
+        assert 'href="/terms-of-use"' in page.text
+        assert 'href="/privacy-policy"' in page.text
+        assert 'href="https://www.apache.org/licenses/LICENSE-2.0"' in page.text
+        assert "Apache 2.0 License" in page.text
+
+    # 4. Signup screen links to Terms of Use & Privacy Policy and enforces acceptance
+    reg_page = client.get("/register")
+    assert reg_page.status_code == 200
+    assert 'href="/terms-of-use"' in reg_page.text
+    assert 'href="/privacy-policy"' in reg_page.text
+    assert "not for clinical use" in reg_page.text
+
+    reg_csrf = _extract_csrf(reg_page.text)
+    no_terms = client.post(
+        "/register",
+        data={
+            "email": "no-terms@example.org",
+            "display_name": "No Terms User",
+            "password": "StrongPassword123!",
+            "password_confirm": "StrongPassword123!",
+            "csrf_token": reg_csrf,
+        },
+    )
+    assert no_terms.status_code == 400
+    assert "terms of use" in no_terms.text.lower()
+
+    # 5. Stylesheet includes legal page & footer link styling
+    css = client.get("/static/style.css")
+    assert css.status_code == 200
+    assert ".legal-doc" in css.text
+    assert ".footer-links" in css.text
+
+
+def test_chat_uses_wide_container_while_topbar_footer_and_other_pages_stay_standard(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_services(monkeypatch, dev_mode=True)
+
+    # Authenticate a modular test user so /chat and /explore render HTML
+    reg_csrf = _extract_csrf(client.get("/register").text)
+    reg_ok = client.post(
+        "/register",
+        data={
+            "email": "chat-wide-layout@example.org",
+            "display_name": "Chat Wide Layout",
+            "password": "StrongPassword123!",
+            "password_confirm": "StrongPassword123!",
+            "terms_accepted": "on",
+            "csrf_token": reg_csrf,
+        },
+    )
+    verify_match = re.search(r"/verify-email\?token=([A-Za-z0-9_\-]+)", reg_ok.text)
+    assert verify_match is not None
+    client.get(verify_match.group(0))
+
+    # Unauthenticated /login keeps container-narrow
+    login_page = client.get("/login")
+    assert login_page.status_code == 200
+    assert '<main class="container container-narrow">' in login_page.text
+    assert "container-wide" not in login_page.text
+
+    login_csrf = _extract_csrf(login_page.text)
+    client.post(
+        "/login",
+        data={
+            "email": "chat-wide-layout@example.org",
+            "password": "StrongPassword123!",
+            "next_url": "/chat",
+            "csrf_token": login_csrf,
+        },
+        follow_redirects=False,
+    )
+
+    # 1. /chat uses the wide container class
+    chat_page = client.get("/chat")
+    assert chat_page.status_code == 200
+    assert '<main class="container container-wide">' in chat_page.text
+
+    # 2. /explore and /keys keep the standard container
+    explore_page = client.get("/explore")
+    assert explore_page.status_code == 200
+    assert "container-wide" not in explore_page.text
+
+    keys_page = client.get("/keys")
+    assert keys_page.status_code == 200
+    assert "container-wide" not in keys_page.text
+
+    # 3. Stylesheet caps .container-wide at 1680px while .topbar-inner & .footer-inner remain at 1040px
+    css = client.get("/static/style.css")
+    assert css.status_code == 200
+    assert re.search(r"\.container-wide\s*\{[^}]*max-width:\s*1680px;", css.text) is not None
+    assert re.search(r"\.topbar-inner\s*\{[^}]*max-width:\s*1040px;", css.text) is not None
+    assert re.search(r"\.footer-inner\s*\{[^}]*max-width:\s*1040px;", css.text) is not None
+
+
+def test_explore_ontology_hierarchy_displays_parent_and_child_labels(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_services(monkeypatch, dev_mode=True)
+
+    # Authenticate a modular test user so /explore renders HTML
+    reg_csrf = _extract_csrf(client.get("/register").text)
+    reg_ok = client.post(
+        "/register",
+        data={
+            "email": "hierarchy-labels@example.org",
+            "display_name": "Hierarchy Labels",
+            "password": "StrongPassword123!",
+            "password_confirm": "StrongPassword123!",
+            "terms_accepted": "on",
+            "csrf_token": reg_csrf,
+        },
+    )
+    verify_match = re.search(r"/verify-email\?token=([A-Za-z0-9_\-]+)", reg_ok.text)
+    assert verify_match is not None
+    client.get(verify_match.group(0))
+    login_csrf = _extract_csrf(client.get("/login").text)
+    client.post(
+        "/login",
+        data={
+            "email": "hierarchy-labels@example.org",
+            "password": "StrongPassword123!",
+            "next_url": "/explore",
+            "csrf_token": login_csrf,
+        },
+        follow_redirects=False,
+    )
+
+    seed_hit = SearchHit(
+        id="uuid-snomed-acute-pneumonia",
+        entity_type=SearchEntityType.CONCEPT,
+        score=1.0,
+        match_sources=[MatchSource.EXACT_CODE],
+        coding=FHIRCoding(system="http://snomed.info/sct", code="233604007", display="Pneumonia"),
+        macro="http://snomed.info/sct|233604007|Pneumonia",
+        properties={"vocabulary": "SNOMED", "domain": "Condition", "standard": "S"},
+        related=[
+            RelatedConceptHit(
+                id="uuid-snomed-parent",
+                entity_type=SearchEntityType.CONCEPT,
+                direction=RelationDirection.FORWARD,
+                relation_reason=MatchSource.IS_A_PARENT,
+                relationship_id="Is a",
+                score=0.88,
+                coding=FHIRCoding(
+                    system="http://snomed.info/sct",
+                    code="19829001",
+                    display="Disorder of lung",
+                ),
+                macro="http://snomed.info/sct|19829001|Disorder of lung",
+                properties={"vocabulary": "SNOMED", "domain": "Condition", "standard": "S"},
+            ),
+            RelatedConceptHit(
+                id="uuid-snomed-child",
+                entity_type=SearchEntityType.CONCEPT,
+                direction=RelationDirection.REVERSE,
+                relation_reason=MatchSource.IS_A_CHILD,
+                relationship_id="Is a",
+                score=0.84,
+                coding=FHIRCoding(
+                    system="http://snomed.info/sct",
+                    code="75570004",
+                    display="Viral pneumonia",
+                ),
+                macro="http://snomed.info/sct|75570004|Viral pneumonia",
+                properties={"vocabulary": "SNOMED", "domain": "Condition", "standard": "S"},
+            ),
+            RelatedConceptHit(
+                id="uuid-icd10-j189",
+                entity_type=SearchEntityType.CONCEPT,
+                direction=RelationDirection.REVERSE,
+                relation_reason=MatchSource.MAPPED_FROM,
+                relationship_id="Maps to",
+                score=0.92,
+                coding=FHIRCoding(
+                    system="http://hl7.org/fhir/sid/icd-10-cm",
+                    code="J18.9",
+                    display="Pneumonia, unspecified organism",
+                ),
+                macro="http://hl7.org/fhir/sid/icd-10-cm|J18.9|Pneumonia, unspecified organism",
+                properties={"vocabulary": "ICD10CM", "domain": "Condition"},
+            ),
+        ],
+    )
+    seed_url = build_drilldown_url(
+        node_id=seed_hit.id,
+        entity_type=seed_hit.entity_type,
+        vocabulary="SNOMED",
+        code="233604007",
+    )
+    neighborhood = EntityNeighborhood(
+        seed=seed_hit,
+        drilldown_url=seed_url,
+        nodes=[],
+        edges=[],
+    )
+    search_resp = SearchResponse(
+        query="233604007",
+        nlu=NLUParseResult(raw_query="233604007", normalized_query="233604007", intent=NLUIntent.SEARCH),
+        total_hits=1,
+        hits=[seed_hit],
+        duration_ms=4.2,
+    )
+    monkeypatch.setattr(
+        "gosmart_dictionary_service.web.router.search_service",
+        _PortalStubSearchService(neighborhood, search_resp),
+    )
+
+    resp = client.get("/explore?id=uuid-snomed-acute-pneumonia&entity_type=Concept&vocab=SNOMED&code=233604007")
+    assert resp.status_code == 200
+    assert "Ontology Hierarchy (IS_A Parents &amp; Children)" in resp.text
+
+    # Isolate the Ontology Hierarchy card section from Crosswalks
+    hierarchy_heading = "Ontology Hierarchy (IS_A Parents &amp; Children)"
+    hierarchy_section = resp.text.split(hierarchy_heading, 1)[1].split("</section>", 1)[0]
+    assert ">parent<" in hierarchy_section
+    assert ">child<" in hierarchy_section
+    assert ">forward<" not in hierarchy_section
+    assert ">reverse<" not in hierarchy_section
+    assert "Disorder of lung" in hierarchy_section
+    assert "Viral pneumonia" in hierarchy_section
+
+    # Non-hierarchical crosswalk table continues to show graph direction ("reverse")
+    crosswalk_section = resp.text.split("Crosswalks &amp; Lifecycle Mappings", 1)[1].split("</section>", 1)[0]
+    assert ">reverse<" in crosswalk_section
+    assert "J18.9" in crosswalk_section

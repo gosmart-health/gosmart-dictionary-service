@@ -183,7 +183,8 @@ def create_app() -> FastAPI:
         fastapi_app.mount(mcp_mount, streamable_app, name="mcp")
         fastapi_app.mount(mcp_sse_mount, get_mcp_sse_app(settings), name="mcp_sse")
 
-    # Mount multi-page HTML web portal routes (/, /register, /verify-email, /login, /logout, /keys, /chat)
+    # Mount multi-page HTML web portal routes
+    # (/, /terms-of-use, /privacy-policy, /register, /verify-email, /login, /logout, /keys, /chat, /explore)
     fastapi_app.include_router(web_router)
 
     return fastapi_app

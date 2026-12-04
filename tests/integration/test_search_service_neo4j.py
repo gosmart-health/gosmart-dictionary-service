@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+from collections.abc import Sequence
 
 import pytest
 
 from gosmart_dictionary_service.db.neo4j import Neo4jClient
+from gosmart_dictionary_service.model.llm_config import LLM_Config
 from gosmart_dictionary_service.model.search import (
     MatchSource,
     NLUIntent,
@@ -21,7 +24,10 @@ from gosmart_dictionary_service.model.search import (
     SearchEntityType,
 )
 from gosmart_dictionary_service.service.chat_service import ChatRequest, DictionaryChatService
+from gosmart_dictionary_service.service.embedding_service import EmbeddingService
+from gosmart_dictionary_service.service.nlu_service import ClinicalNLUService
 from gosmart_dictionary_service.service.search_service import SearchService
+from gosmart_dictionary_service.service.system_service import SystemService
 
 TEST_ID = "test_search_service_neo4j"
 
@@ -114,6 +120,19 @@ def test_search_service_isolated_graph_operations(caplog: pytest.LogCaptureFixtu
                     display: 'Test Chest', system_uri: 'http://loinc.org',
                     domain_id: 'Observation', is_deprecated: false, synonyms: [], test_id: $tid
                 })
+                CREATE (d_elem:DicomElement {
+                    id: 'test-d-00180050', tag: '(0018,0050)', tag_hex: '00180050',
+                    keyword: 'TestSliceThickness', name: 'Test Slice Thickness',
+                    vr: 'DS', vm: '1', is_retired: false,
+                    description: 'Test nominal reconstructed slice thickness in millimeters.',
+                    test_id: $tid
+                })
+                CREATE (d_mod:DicomModule {
+                    id: 'test-d-mod-image-plane', module_id: 'test-image-plane',
+                    name: 'Test Image Plane Module',
+                    description: 'Test spatial geometry of reconstructed slices.',
+                    test_id: $tid
+                })
                 CREATE (c_parent)-[:BELONGS_TO_SYSTEM {id: 'test-r-1', test_id: $tid}]->(cs_snomed)
                 CREATE (c_child)-[:BELONGS_TO_SYSTEM {id: 'test-r-2', test_id: $tid}]->(cs_snomed)
                 CREATE (c_icd)-[:BELONGS_TO_SYSTEM {id: 'test-r-3', test_id: $tid}]->(cs_icd)
@@ -199,6 +218,45 @@ def test_search_service_isolated_graph_operations(caplog: pytest.LogCaptureFixtu
             assert ft_resp.total_hits >= 1
             ft_codes = {h.coding.code for h in ft_resp.hits}
             assert "T-53084003" in ft_codes
+
+            # Unified DICOM hybrid Lucene + runtime in-memory vector rerank + LLM query expansion
+            await SystemService(client=client).bootstrap_system(
+                acted_by="pytest_search_neo4j",
+                test_id=TEST_ID,
+                ensure_schema=False,
+                seed_default_llm_configs=True,
+            )
+
+            def _det_embed(texts: Sequence[str], cfg: LLM_Config) -> list[list[float]]:
+                dims = cfg.dimensions_truncated or cfg.dimensions or 768
+                out: list[list[float]] = []
+                for txt in texts:
+                    seed_val = sum(ord(ch) for ch in txt)
+                    out.append([math.sin(seed_val + idx + 1) + 1.5 for idx in range(dims)])
+                return out
+
+            det_emb_svc = EmbeddingService(client=client, embed_fn=_det_embed)
+            det_nlu_svc = ClinicalNLUService(
+                client=client,
+                synthesize_fn=lambda *_args: ["Test Image Plane Module"],
+            )
+            hybrid_svc = SearchService(client=client, embedding_service=det_emb_svc, nlu_service=det_nlu_svc)
+            dicom_hybrid_resp = await hybrid_svc.search(
+                "Test Slice Thickness",
+                entity_types=["dicom"],
+                expand_with_llm=True,
+                rerank_with_embeddings=True,
+                limit=5,
+                test_id=TEST_ID,
+            )
+            assert dicom_hybrid_resp.warnings == []
+            dicom_ids = {h.id: h for h in dicom_hybrid_resp.hits}
+            assert "test-d-00180050" in dicom_ids
+            assert "test-d-mod-image-plane" in dicom_ids
+            assert MatchSource.FULLTEXT in dicom_ids["test-d-00180050"].match_sources
+            assert MatchSource.HYBRID in dicom_ids["test-d-00180050"].match_sources
+            assert dicom_ids["test-d-00180050"].vector_score is not None
+            assert MatchSource.LLM_EXPANSION in dicom_ids["test-d-mod-image-plane"].match_sources
 
             # Dynamic schema alert on unloaded RxNorm against isolated test_id graph
             rx_resp = await svc.search("RxNorm 1191", rerank_with_embeddings=False, test_id=TEST_ID)

@@ -17,6 +17,7 @@ services:
       - NEO4J_server_memory_heap_max__size=${NEO4J_HEAP_MAX:-3G}
       - NEO4J_server_memory_pagecache_size=${NEO4J_PAGECACHE:-2G}
       - NEO4J_dbms_memory_transaction_total_max=${NEO4J_TX_MAX:-1G}
+      - NEO4J_PLUGINS=["apoc"]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:7474 || exit 1"]
       interval: 10s

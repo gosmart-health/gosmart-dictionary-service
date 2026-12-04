@@ -449,6 +449,15 @@ def _normalize_scope(raw_scope: Optional[str]) -> ChatSearchScope:
     return _VALID_CHAT_SCOPES.get(key, "auto")
 
 
+def _format_relation_direction_label(rel: RelatedConceptHit) -> str:
+    """Return intuitive ``parent``/``child`` labels for IS_A hierarchy rows, preserving graph direction elsewhere."""
+    if rel.relation_reason == MatchSource.IS_A_PARENT:
+        return "parent"
+    if rel.relation_reason == MatchSource.IS_A_CHILD:
+        return "child"
+    return rel.direction.value
+
+
 def _format_related_row(rel: RelatedConceptHit) -> Dict[str, Any]:
     props = rel.properties or {}
     vocab = str(props["vocabulary"]) if props.get("vocabulary") else None
@@ -502,7 +511,7 @@ def _format_related_row(rel: RelatedConceptHit) -> Dict[str, Any]:
         "identifier": identifier,
         "display": rel.coding.display or identifier,
         "predicate": rel.relationship_id or rel.relation_reason.value,
-        "direction": rel.direction.value,
+        "direction": _format_relation_direction_label(rel),
         "reason": rel.relation_reason.value,
         "details": " · ".join(detail_bits),
         "macro": rel.macro,
@@ -539,8 +548,8 @@ def _group_neighborhood_tables(neighborhood: EntityNeighborhood) -> List[Dict[st
     if hierarchy:
         groups.append(
             {
-                "title": "Ontology Hierarchy (IS_A Parents & Subtypes)",
-                "subtitle": "Direct supertype and subtype concepts in the terminology graph.",
+                "title": "Ontology Hierarchy (IS_A Parents & Children)",
+                "subtitle": "Direct parent (supertype) and child (subtype) concepts in the terminology graph.",
                 "rows": hierarchy,
             }
         )
@@ -594,6 +603,34 @@ async def home_page(
         request,
         "home.html",
         {"active_page": "home"},
+        current_user=current_user,
+    )
+
+
+@web_router.get("/terms-of-use", response_class=HTMLResponse)
+async def terms_of_use_page(
+    request: Request,
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Response:
+    """Render the public Terms of Use page."""
+    return _render(
+        request,
+        "terms_of_use.html",
+        {"active_page": "terms"},
+        current_user=current_user,
+    )
+
+
+@web_router.get("/privacy-policy", response_class=HTMLResponse)
+async def privacy_policy_page(
+    request: Request,
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Response:
+    """Render the public Privacy Policy page."""
+    return _render(
+        request,
+        "privacy_policy.html",
+        {"active_page": "privacy"},
         current_user=current_user,
     )
 

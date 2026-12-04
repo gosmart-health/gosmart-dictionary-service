@@ -11,11 +11,9 @@ import pytest
 
 from gosmart_dictionary_service.__main__ import main as cli_main
 from gosmart_dictionary_service.actor.clinical_terms_ingestion_actor import ClinicalTermsIngestionActor
-from gosmart_dictionary_service.actor.embedding_actor import EmbeddingActor
 from gosmart_dictionary_service.ingestor.clinical_terms_ingestor import (
     ClinicalTermsIngesterService,
     ClinicalTermsIngestionOptions,
-    build_concept_embedding_items,
 )
 from gosmart_dictionary_service.model.actor_message import (
     ClinicalTermsCleanupMessage,
@@ -23,7 +21,6 @@ from gosmart_dictionary_service.model.actor_message import (
 )
 from gosmart_dictionary_service.model.clinical import ClinicalIngestionProfile
 from gosmart_dictionary_service.model.result import STATUS_BAD_REQUEST, STATUS_OK
-from gosmart_dictionary_service.service.embedding_service import EmbeddingBatchReport
 
 
 def _write_tsv(path: Path, headers: List[str], rows: List[List[str]]) -> None:
@@ -281,8 +278,6 @@ def test_dry_run_full_valid_and_demo_core_profiles(tmp_path: Path) -> None:
     assert full_report.skipped_counts["SYNONYM_FILTERED_LANGUAGE"] == 1  # Spanish
     assert full_report.skipped_counts["REL_SELF_LOOP"] == 1
     assert full_report.skipped_counts["REL_INVALID"] == 1
-    # 5 valid Standard concepts (1001, 1002, 1003, 3001, 4001)
-    assert full_report.embedding_candidates_count == 5
 
     # 2. DEMO_CORE profile: excludes deprecated 1004 -> 6 valid concepts across demo domains
     demo_report = service.ingest_sync(
@@ -367,7 +362,7 @@ def test_ingester_writes_batched_cypher_and_skms_metadata_with_mock_client(tmp_p
     assert edge_props["mapping_source"] == "OHDSI"
 
 
-def test_clinical_terms_ingestion_actor_and_embedding_delegation(tmp_path: Path) -> None:
+def test_clinical_terms_ingestion_actor_ingest_and_cleanup(tmp_path: Path) -> None:
     seed_dir = write_synthetic_athena_dir(tmp_path / "athena")
 
     class _FakeTx:
@@ -386,42 +381,23 @@ def test_clinical_terms_ingestion_actor_and_embedding_delegation(tmp_path: Path)
     mock_sys = MagicMock()
     mock_sys.cleanup_test_data_sync.return_value = {"deleted": 7, "message": "Cleaned test_id"}
 
-    mock_emb_svc = MagicMock()
-    mock_emb_svc.embed_items_sync.side_effect = lambda items, **kwargs: EmbeddingBatchReport(
-        total_items=len(items),
-        embedded_count=len(items),
-        skipped_existing_count=0,
-        persisted_count=len(items),
-        model_tag="embedding-v1",
-        provider="ollama",
-        model="embeddinggemma-2:270m",
-        dimensions=768,
-        test_id=kwargs.get("test_id"),
-    )
-
     ingester = ClinicalTermsIngesterService(
         client=mock_client,
         system_service=mock_sys,
-        embedding_service=mock_emb_svc,
     )
 
-    emb_actor = EmbeddingActor.start(service=mock_emb_svc)
-    ingest_actor = ClinicalTermsIngestionActor.start(ingester=ingester, embedding_actor_ref=emb_actor)
+    ingest_actor = ClinicalTermsIngestionActor.start(ingester=ingester)
     try:
         res = ingest_actor.ask(
             ClinicalTermsIngestMessage(
                 source_dir=str(seed_dir),
                 ensure_schema=False,
-                compute_embeddings=True,
-                embedding_dispatch_chunk_size=2,
                 test_id="unit_actor_clinical",
             )
         )
         assert res.status == STATUS_OK, res.message
         assert res.value is not None
         assert res.value.node_counts["Concept"] == 7
-        assert res.value.embedding_report is not None
-        assert res.value.embedding_report.persisted_count == 5
 
         cleanup_res = ingest_actor.ask(ClinicalTermsCleanupMessage(test_id="unit_actor_clinical"))
         assert cleanup_res.status == STATUS_OK
@@ -431,25 +407,6 @@ def test_clinical_terms_ingestion_actor_and_embedding_delegation(tmp_path: Path)
         assert bad_res.status == STATUS_BAD_REQUEST
     finally:
         ingest_actor.stop()
-        emb_actor.stop()
-
-
-def test_build_concept_embedding_items_contextual_and_synonyms() -> None:
-    items = build_concept_embedding_items(
-        concept_id="cid-1",
-        vocabulary_id="SNOMED",
-        domain_id="Condition",
-        code="59282003",
-        display="Pulmonary embolism",
-        synonyms=["PE", "Blood clot in lung artery"],
-        contextual=True,
-        embed_synonyms=True,
-    )
-    assert len(items) == 2
-    assert items[0].target_field_tag == "DISPLAY"
-    assert items[0].text == "SNOMED Condition (59282003): Pulmonary embolism"
-    assert items[1].target_field_tag == "SYNONYM"
-    assert "PE; Blood clot in lung artery" in items[1].text
 
 
 def test_missing_source_directory_raises_file_not_found(tmp_path: Path) -> None:

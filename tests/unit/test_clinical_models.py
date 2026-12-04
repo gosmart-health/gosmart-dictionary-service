@@ -6,10 +6,8 @@ import pytest
 from pydantic import ValidationError
 
 from gosmart_dictionary_service.model.actor_message import (
-    ALLOWED_EMBEDDING_TARGET_LABELS,
     ClinicalTermsCleanupMessage,
     ClinicalTermsIngestMessage,
-    EmbeddingItem,
 )
 from gosmart_dictionary_service.model.clinical import (
     AthenaConceptMetadataSeed,
@@ -32,7 +30,6 @@ from gosmart_dictionary_service.model.clinical import (
     parse_athena_date,
     resolve_code_system_uri,
 )
-from gosmart_dictionary_service.model.embedding import DictionaryEmbeddingFieldTag
 
 
 def test_resolve_code_system_uri_canonical_and_fallback() -> None:
@@ -237,17 +234,6 @@ def test_metadata_seeds_and_actor_messages_validation() -> None:
     )
     assert crm.confidence == 0.9
     assert crm.relationship_predicate_id == "broadMatch"
-
-    assert "Concept" in ALLOWED_EMBEDDING_TARGET_LABELS
-    assert "CodeSystem" in ALLOWED_EMBEDDING_TARGET_LABELS
-    emb_item = EmbeddingItem(
-        target_node_id="concept-uuid",
-        target_label="Concept",
-        target_field_tag=DictionaryEmbeddingFieldTag.DISPLAY,
-        text="SNOMED Condition (59282003): Pulmonary embolism",
-    )
-    assert emb_item.target_label == "Concept"
-    assert emb_item.target_field_tag == "DISPLAY"
 
     msg = ClinicalTermsIngestMessage(profile=ClinicalIngestionProfile.DEMO_CORE, test_id=" t1 ")
     assert msg.profile == ClinicalIngestionProfile.DEMO_CORE
