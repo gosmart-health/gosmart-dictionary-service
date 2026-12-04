@@ -17,11 +17,13 @@ from pydantic import BaseModel, Field
 from gosmart_dictionary_service.core.config import Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
+from gosmart_dictionary_service.model.auth import QuotaStatus
 from gosmart_dictionary_service.model.llm_config import (
     DEFAULT_EMBEDDING_CONFIG_TAG,
     DEFAULT_INFERENCE_CONFIG_TAG,
     LLM_Config,
     build_default_inference_llm_config,
+    resolve_provider_api_key,
 )
 from gosmart_dictionary_service.model.search import (
     MatchSource,
@@ -225,6 +227,10 @@ class ChatResponse(BaseModel):
         default=None,
         description="Dictionary search & NLU latency in milliseconds",
     )
+    quota: Optional[QuotaStatus] = Field(
+        default=None,
+        description="Updated 5-hour LLM search/chat quota status for the authenticated user",
+    )
 
 
 @dataclass
@@ -295,8 +301,6 @@ def _primary_source_label(match_sources: Sequence[MatchSource]) -> str:
         return "exact"
     if MatchSource.HYBRID in match_sources:
         return "hybrid"
-    if MatchSource.VECTOR in match_sources and MatchSource.FULLTEXT not in match_sources:
-        return "vector"
     if MatchSource.FULLTEXT in match_sources:
         return "fulltext"
     if match_sources:
@@ -555,7 +559,7 @@ class DictionaryChatService:
     def _get_or_create_genkit_client(self, config: LLM_Config) -> Tuple[Genkit, str]:
         """Build or reuse a Genkit client and canonical model reference for ``config``."""
         provider = config.provider.strip().lower()
-        resolved_key = config.resolve_api_key()
+        resolved_key = resolve_provider_api_key(config, self.settings)
         project_id = config.project_id or self.settings.VERTEX_AI_PROJECT_ID
         location = config.location or self.settings.VERTEX_AI_LOCATION
         fingerprint = config.client_fingerprint(resolved_api_key=resolved_key, fallback_project_id=project_id)

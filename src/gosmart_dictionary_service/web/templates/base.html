@@ -30,6 +30,17 @@
           <a href="/explore" class="{% if active_page == 'explore' %}active{% endif %}">Explorer</a>
           <a href="/docs">API Docs</a>
           <span class="nav-user">
+            {% if user_quota %}
+              <span
+                id="nav-quota-badge"
+                class="pill pill-quota {% if user_quota.is_unlimited %}pill-active{% elif user_quota.limit_rate_per_5h == 0 %}pill-revoked{% elif user_quota.limit_rate_per_5h <= 10 %}pill-warn{% else %}pill-info{% endif %}"
+                data-unlimited="{{ '1' if user_quota.is_unlimited else '0' }}"
+                data-limit-per-5h="{{ '' if user_quota.is_unlimited else user_quota.limit_per_5h }}"
+                data-remaining="{{ '' if user_quota.is_unlimited else user_quota.limit_rate_per_5h }}"
+                data-reset-epoch="{{ '' if user_quota.is_unlimited else user_quota.limit_reset_epoch }}"
+                title="{% if user_quota.is_unlimited %}Paid / exempt tier — unlimited AI search &amp; chat queries{% else %}Free demonstration quota: {{ user_quota.limit_per_5h }} AI search &amp; chat queries per 5 hours{% endif %}"
+              >{% if user_quota.is_unlimited %}Unlimited queries{% else %}{{ user_quota.limit_rate_per_5h }} / {{ user_quota.limit_per_5h }} queries left{% endif %}</span>
+            {% endif %}
             <span>{{ current_user.display_name or current_user.primary_email }}</span>
             <form method="post" action="/logout" style="display:inline;margin:0;">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -59,7 +70,20 @@
   </main>
 
   <footer class="footer">
-    <span>{{ app_name }} v{{ app_version }} · GoSmart Health Terminology &amp; Ontology Dictionary Service</span>
+    <div class="footer-inner">
+      <span>
+        {{ app_name }} v{{ app_version }} · GoSmart Health Terminology &amp; Ontology Dictionary Service
+      </span>
+      <nav class="footer-links" aria-label="Footer Navigation">
+        <a href="https://gosmart.health/docs/gosmart-dictionary-service/" target="_blank" rel="noopener noreferrer">Documentation</a>
+        <span aria-hidden="true">·</span>
+        <a href="/terms-of-use" class="{% if active_page == 'terms' %}active{% endif %}">Terms of Use</a>
+        <span aria-hidden="true">·</span>
+        <a href="/privacy-policy" class="{% if active_page == 'privacy' %}active{% endif %}">Privacy Policy</a>
+        <span aria-hidden="true">·</span>
+        <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache 2.0 License</a>
+      </nav>
+    </div>
   </footer>
 
   <script src="/static/portal.js" defer></script>

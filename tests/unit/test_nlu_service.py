@@ -314,3 +314,20 @@ def test_ontology_intents_skip_default_llm_expansion(utterance: str, expected_in
     res = svc.parse(utterance)
     assert res.intent == expected_intent
     assert called is False
+
+
+def test_nlu_service_default_googleai_gemini_31_flash_lite_client() -> None:
+    from pydantic import SecretStr
+
+    from tests.conftest import make_test_settings
+
+    svc = ClinicalNLUService(
+        client=_MockNeo4jClient(),  # type: ignore[arg-type]
+        settings=make_test_settings(GOOGLE_AI_API_KEY=SecretStr("studio-key")),
+    )
+    cfg = asyncio.run(svc._resolve_inference_config())
+    assert cfg.provider == "googleai"
+    assert cfg.model == "gemini-3.1-flash-lite"
+    ai, model_ref = svc._get_or_create_genkit_client(cfg.model_copy(update={"api_key": ""}))
+    assert ai is not None
+    assert model_ref == "googleai/gemini-3.1-flash-lite"

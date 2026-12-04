@@ -17,6 +17,23 @@
     </div>
   </div>
 
+  {% if user_quota and not user_quota.is_unlimited %}
+    <div id="page-quota-bar" class="quota-notice-bar" role="status">
+      <div>
+        <strong>Free Demonstration Usage:</strong>
+        <strong id="page-quota-remaining" class="mono">{{ user_quota.limit_rate_per_5h }}</strong> /
+        <span id="page-quota-limit" class="mono">{{ user_quota.limit_per_5h }}</span>
+        AI search &amp; chat queries left in this 5-hour window
+        {% if user_quota.limit_reset_epoch %}
+          · Refills <time id="page-quota-reset-time" data-local-epoch="{{ user_quota.limit_reset_epoch }}">{{ user_quota.limit_reset_iso }}</time>
+        {% endif %}
+      </div>
+      <div class="quota-notice-subtext">
+        Natural-language searches count as 1 query; clicking any code or <strong>Drill Down</strong> link is unmetered.
+      </div>
+    </div>
+  {% endif %}
+
   <form id="explore-search-form" method="get" action="/explore" class="explore-search-bar">
     <input
       id="explore-query"
@@ -47,13 +64,36 @@
       <span class="btn-label">Search</span>
     </button>
   </form>
+  <p class="query-disclaimer">Technical demonstration, not for clinical use.</p>
 
   <div id="explore-status" class="search-status-bar" role="status" aria-live="polite" hidden>
     <span class="loading-spinner loading-spinner-sm" aria-hidden="true"></span>
     <span id="explore-status-text"></span>
   </div>
 
-  {% if error %}
+  {% if quota_exceeded %}
+    <div
+      id="quota-exceeded-banner"
+      class="alert alert-error quota-exceeded-banner"
+      role="alert"
+      style="margin-top:1rem;margin-bottom:0;"
+    >
+      <div class="quota-exceeded-title">5-Hour Demonstration Search Quota Reached</div>
+      <div>
+        Free accounts include
+        <strong id="quota-exceeded-limit" class="mono">{{ quota_exceeded.limit_per_5h }}</strong>
+        AI search &amp; chat queries every 5 hours to keep shared LLM capacity responsive for demonstrations.
+        Your quota will free up and refill at
+        <strong class="quota-reset-highlight">
+          <time id="quota-exceeded-reset-time" data-local-epoch="{{ quota_exceeded.limit_reset_epoch }}">{{ quota_exceeded.limit_reset_iso }}</time>
+        </strong>
+        (local system time).
+      </div>
+      <div class="quota-exceeded-hint">
+        Exact entity drill-down links (<code class="mono">/explore?vocab=...&amp;code=...</code>) remain available without consuming quota.
+      </div>
+    </div>
+  {% elif error %}
     <div class="alert alert-error" role="alert" style="margin-top:1rem;margin-bottom:0;">{{ error }}</div>
   {% endif %}
 

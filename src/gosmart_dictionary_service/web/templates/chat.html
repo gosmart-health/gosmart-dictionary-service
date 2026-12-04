@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}AI Chat — {{ app_name }}{% endblock %}
+{% block container_class %}container-wide{% endblock %}
 
 {% block content %}
 <section class="card">
@@ -17,7 +18,48 @@
     </div>
   </div>
 
-  {% if error %}
+  {% if user_quota and not user_quota.is_unlimited %}
+    <div id="page-quota-bar" class="quota-notice-bar" role="status">
+      <div>
+        <strong>Free Demonstration Usage:</strong>
+        <strong id="page-quota-remaining" class="mono">{{ user_quota.limit_rate_per_5h }}</strong> /
+        <span id="page-quota-limit" class="mono">{{ user_quota.limit_per_5h }}</span>
+        AI search &amp; chat queries left in this 5-hour window
+        {% if user_quota.limit_reset_epoch %}
+          · Refills <time id="page-quota-reset-time" data-local-epoch="{{ user_quota.limit_reset_epoch }}">{{ user_quota.limit_reset_iso }}</time>
+        {% endif %}
+      </div>
+      <div class="quota-notice-subtext">
+        Each question counts as 1 query. Exact entity drill-downs and API key management do not consume quota.
+      </div>
+    </div>
+  {% endif %}
+
+  <div
+    id="quota-exceeded-banner"
+    class="alert alert-error quota-exceeded-banner {% if not quota_exceeded %}is-hidden{% endif %}"
+    role="alert"
+  >
+    <div class="quota-exceeded-title">5-Hour Demonstration Search Quota Reached</div>
+    <div>
+      Free accounts include
+      <strong id="quota-exceeded-limit" class="mono">{{ quota_exceeded.limit_per_5h if quota_exceeded else (user_quota.limit_per_5h if user_quota else 100) }}</strong>
+      AI search &amp; chat queries every 5 hours to keep shared LLM capacity responsive for demonstrations.
+      Your quota will free up and refill at
+      <strong class="quota-reset-highlight">
+        <time
+          id="quota-exceeded-reset-time"
+          data-local-epoch="{{ quota_exceeded.limit_reset_epoch if quota_exceeded else (user_quota.limit_reset_epoch if user_quota else '') }}"
+        >{{ quota_exceeded.limit_reset_iso if quota_exceeded else (user_quota.limit_reset_iso if user_quota else '') }}</time>
+      </strong>
+      (local system time).
+    </div>
+    <div class="quota-exceeded-hint">
+      You can continue inspecting exact codes and ontology neighborhoods via <a href="/explore">Explorer</a> drill-down links or manage <a href="/keys">API Keys</a> while waiting.
+    </div>
+  </div>
+
+  {% if error and not quota_exceeded %}
     <div class="alert alert-error" role="alert">{{ error }}</div>
   {% endif %}
 
@@ -195,6 +237,7 @@
         maxlength="4000"
         placeholder="Ask about SNOMED, LOINC, ICD-10-CM, UCUM, or DICOM tags, modules, CIODs, and SOP classes..."
       >{{ prefill_message }}</textarea>
+      <p class="query-disclaimer">Technical demonstration, not for clinical use.</p>
     </div>
 
     <div class="chat-options-bar">

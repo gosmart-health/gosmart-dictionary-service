@@ -137,7 +137,7 @@ def test_search_hit_to_citation_maps_clinical_dicom_and_related_drilldowns() -> 
         id="uuid-dicom-00180050",
         entity_type=SearchEntityType.DICOM_ELEMENT,
         score=0.81,
-        match_sources=[MatchSource.FULLTEXT, MatchSource.VECTOR, MatchSource.HYBRID],
+        match_sources=[MatchSource.FULLTEXT, MatchSource.HYBRID],
         coding=FHIRCoding(
             system="http://gosmart.health/terminology/dicom-tag",
             code="00180050",
@@ -306,3 +306,19 @@ async def test_chat_service_degrades_gracefully_when_context_disabled_or_provide
     )
     with pytest.raises(ChatProviderError, match="Ollama connection refused"):
         await svc_fail.chat(ChatRequest(message="Hello"))
+
+
+@pytest.mark.anyio
+async def test_chat_service_defaults_to_googleai_gemini_31_flash_lite() -> None:
+    from pydantic import SecretStr
+
+    svc = DictionaryChatService(
+        llm_config_service=_StubLLMConfigService(None),  # type: ignore[arg-type]
+        settings=make_test_settings(GOOGLE_AI_API_KEY=SecretStr("studio-key")),
+    )
+    cfg = await svc.resolve_inference_config()
+    assert cfg.provider == "googleai"
+    assert cfg.model == "gemini-3.1-flash-lite"
+    ai, model_ref = svc._get_or_create_genkit_client(cfg.model_copy(update={"api_key": ""}))
+    assert ai is not None
+    assert model_ref == "googleai/gemini-3.1-flash-lite"

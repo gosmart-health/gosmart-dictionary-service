@@ -17,7 +17,6 @@ logger = get_logger("gosmart_ds.schema")
 # script injection and guarantees fail-closed detection of missing schema assets.
 SCHEMA_SCRIPT_FILES: tuple[str, ...] = (
     "system_schema.cypher",
-    "embedding_schema.cypher",
     "dicom_schema.cypher",
     "clinical_schema.cypher",
 )

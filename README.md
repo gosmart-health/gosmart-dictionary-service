@@ -24,11 +24,13 @@ and Genkit-powered LLM flows for terminology resolution and enrichment.
 
 - Python 3.14 (pinned in [`.python-version`](./.python-version))
 - [uv](https://docs.astral.sh/uv/)
+- Neo4j `2026.09+` (Cypher 25 native `SEARCH` clause for Lucene full-text index queries)
 
 ## Project layout
 
 ```
 gosmart-dictionary-service/
+├── .github/workflows/ci.yml           # Linux CI workflow (Ruff lint/format + isolated unit tests)
 ├── pyproject.toml                     # Project metadata, dependencies, NLU entry points, tool config
 ├── .env.example                       # Sample GOSMART_DS_* configuration
 ├── training/                          # spaCy NLU training corpus (`config.json`, `find_coding_schema/`)
@@ -44,7 +46,7 @@ gosmart-dictionary-service/
 │       ├── db/                        # Neo4j async/sync driver & Cypher schema loader/DDL
 │       ├── api/                       # Versioned REST endpoints (`/api/v1/health`, `/auth`, `/chat`)
 │       ├── web/                       # Multi-page HTML portal (Jinja2 templates + static CSS/JS)
-│       ├── actor/                     # Pykka ThreadingActors (DicomIngestionActor, ClinicalTermsIngestionActor, EmbeddingActor)
+│       ├── actor/                     # Pykka ThreadingActors (DicomIngestionActor, ClinicalTermsIngestionActor)
 │       ├── ingestor/                  # Batched Neo4j dictionary ingesters (DicomIngesterService, ClinicalTermsIngesterService)
 │       ├── model/                     # Pydantic domain models (System, Auth, LLM_Config, Embedding, Search, DICOM, Clinical)
 │       ├── nlu/                       # External `gosmart-clinical-nlu` intent specs (`find_coding_schema`)
@@ -79,20 +81,21 @@ Configuration is loaded from `.env` (and environment variables prefixed with `GO
 | `GOSMART_DS_MCP_MAX_HISTORY_TURNS` | `20` | Maximum conversational messages stored per interactive MCP session (`2`–`100`) |
 | `GOSMART_DS_MCP_ALLOWED_HOSTS` | *(unset)* | Optional comma-separated extra `Host` header patterns permitted by MCP DNS-rebinding protection (e.g., `dictionary.gosmart.health,*.gosmart.health`) |
 | `GOSMART_DS_DB_CONNECTION_URI` | `bolt://localhost:7688` | Dedicated Neo4j Bolt URI |
-| `GOSMART_DS_VECTOR_EMBED_PROVIDER` | `ollama` | Default embedding provider (`ollama`, `vertexai`, `googleai`) |
-| `GOSMART_DS_VECTOR_EMBED_SERVER_URL` | `http://localhost:11434` | Default Ollama/custom embedding server URL |
-| `GOSMART_DS_VECTOR_EMBED_MODEL` | `embeddinggemma-2:270m` | Default vector embedding model name |
-| `GOSMART_DS_VECTOR_EMBED_DIMENSIONS` | `768` | Output vector dimensionality for Neo4j vector index |
+| `GOSMART_DS_VECTOR_EMBED_PROVIDER` | `googleai` | Default embedding provider (`googleai`, `vertexai`, `ollama`) |
+| `GOSMART_DS_VECTOR_EMBED_SERVER_URL` | `http://localhost:11434` | Default Ollama/custom embedding server URL (ignored for `googleai`/`vertexai`) |
+| `GOSMART_DS_VECTOR_EMBED_MODEL` | `gemini-embedding-2` | Default vector embedding model name |
+| `GOSMART_DS_VECTOR_EMBED_DIMENSIONS` | `768` | Output vector dimensionality (`128`–`3072` for `gemini-embedding-2`) for runtime semantic reranking |
 | `GOSMART_DS_VECTOR_EMBED_TAG` | `embedding-v1` | Default `LLM_Config.tag` seeded for embeddings |
-| `GOSMART_DS_INFERENCE_PROVIDER` | `ollama` | Default inference provider (`ollama`, `vertexai`, `googleai`) |
-| `GOSMART_DS_INFERENCE_SERVER_URL` | `http://localhost:11434` | Default Ollama/custom inference server URL |
-| `GOSMART_DS_INFERENCE_MODEL` | `gemma4:e2b` | Default inference model name |
+| `GOSMART_DS_INFERENCE_PROVIDER` | `googleai` | Default inference provider (`googleai`, `vertexai`, `ollama`) |
+| `GOSMART_DS_INFERENCE_SERVER_URL` | `http://localhost:11434` | Default Ollama/custom inference server URL (ignored for `googleai`/`vertexai`) |
+| `GOSMART_DS_INFERENCE_MODEL` | `gemini-3.1-flash-lite` | Default inference model name |
 | `GOSMART_DS_INFERENCE_TAG` | `inference-v1` | Default `LLM_Config.tag` seeded for inference |
 | `GOSMART_DS_NLU_MODEL_PATH` | `./nlu_models/intent_models.zip` | Path to the trained `gosmart-clinical-nlu` spaCy model bundle |
-| `GOSMART_DS_NLU_LLM_EXPANSION_ENABLED` | `true` | Enable LLM alternate search phrase synthesis (`gemma4:e2b`) during NLU parsing |
+| `GOSMART_DS_NLU_LLM_EXPANSION_ENABLED` | `true` | Enable LLM alternate search phrase synthesis (`gemini-3.1-flash-lite`) during NLU parsing |
 | `GOSMART_DS_NLU_MAX_ALTERNATE_PHRASES` | `3` | Maximum alternate clinical/DICOM search phrases synthesized per query |
 | `GOSMART_DS_NLU_SCHEMA_CACHE_TTL_SEC` | `60` | TTL (seconds) for caching active Neo4j loaded coding schemas during NLU schema checks |
-| `GOSMART_DS_VERTEX_AI_API_KEY` | *(unset)* | Optional Vertex AI / Google AI API key (referenced via `${GOSMART_DS_VERTEX_AI_API_KEY}`) |
+| `GOSMART_DS_GOOGLE_AI_API_KEY` | *(unset)* | Google AI Studio API key (also accepts `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_API_KEY`) |
+| `GOSMART_DS_VERTEX_AI_API_KEY` | *(unset)* | Optional Vertex AI API key (referenced via `${GOSMART_DS_VERTEX_AI_API_KEY}`; also Google AI fallback) |
 | `GOSMART_DS_VERTEX_AI_LOCATION` | `us-central1` | Default Google Cloud / Vertex AI region |
 | `GOSMART_DS_VERTEX_AI_PROJECT_ID` | *(unset)* | Optional Google Cloud Project ID for Vertex AI |
 | `GOSMART_DS_LLM_CONFIG_ENCRYPTION_KEY` | *(unset)* | Optional Fernet passphrase/key to encrypt literal LLM API keys at rest |
@@ -106,6 +109,7 @@ Configuration is loaded from `.env` (and environment variables prefixed with `GO
 | `GOSMART_DS_BREVO_SENDER_NAME` | `GoSmart Health Dictionary Service` | Sender display name for Brevo transactional emails |
 | `GOSMART_DS_PUBLIC_BASE_URL` | `http://127.0.0.1:8081` | Public origin URL used to construct `/verify-email?token=...` links |
 | `GOSMART_DS_EMAIL_VERIFICATION_EXPIRE_HOURS` | `24` | Expiration window (hours) for registration verification links |
+| `GOSMART_DS_LIMIT_PER_5H` | `100` | Maximum LLM/embedding-invoking user search & AI chat queries per 5-hour window for free (`PUBLIC`) accounts (`PAID`, `INTERNAL_SERVICE`, and `ADMIN` accounts are exempt) |
 | `GOSMART_DS_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
 | `GOSMART_DS_LOG_FORMAT` | `json` | Console renderer: `json` or `console` |
 | `GOSMART_DS_LOG_DIR` | `./logs` | Rotating log file output directory |
@@ -136,9 +140,8 @@ uv run gosmart-ds bootstrap
 # Validate DICOM seed files (dry run — zero DB writes)
 uv run gosmart-ds ingest-dicom --source-dir ./data-source/dicom --dry-run
 
-# Ingest DICOM standard dictionary into Neo4j (and optionally compute 768-dim embeddings)
+# Ingest DICOM standard dictionary into Neo4j (indexed by Neo4j Lucene full-text indexes; semantic reranking runs in memory at query time)
 uv run gosmart-ds ingest-dicom --source-dir ./data-source/dicom --bootstrap
-uv run gosmart-ds ingest-dicom --source-dir ./data-source/dicom --bootstrap --compute-embeddings
 
 # Validate OHDSI Athena clinical terms CSVs (dry run — zero DB writes)
 uv run gosmart-ds ingest-clinical-terms --source-dir ./data-source/clinical-terms --profile full --dry-run
@@ -173,8 +176,8 @@ uv run gosmart-clinical-nlu parse --model nlu_models/intent_models.zip "Look up 
 1. **Trained spaCy NLU Extraction**: Loads `nlu_models/intent_models.zip` via `gosmart-clinical-nlu` to extract coding schemas, clinical codes, DICOM tags, and DICOM UIDs, and dynamically alerts the caller via `SearchResponse.warnings` when a mentioned schema is not loaded in the active Neo4j database (e.g., demo subsets or unsupported schemas like `RxNorm`).
 2. **Deterministic Exact Hits (`score = 1.0`)**: Resolved codes/tags remain at the top of `hits` with `MatchSource.EXACT_CODE` (unknown codes in loaded schemas emit a warning and are skipped so raw numbers are never hallucinated).
 3. **Reverse-Lookup Query Rewriting**: Replaces extracted code spans in the query string with their human-readable Neo4j `Concept.display` / `DicomElement.name` (`nlu.rewritten_query`).
-4. **LLM Alternate Phrase Synthesis (`gemma4:e2b`)**: Uses the active `inference-v1` `LLM_Config` via Genkit (`expand_with_llm=True` by default, with graceful fallback if offline) to synthesize medical/DICOM synonyms (`nlu.synthesized_phrases`).
-5. **Discounted Hybrid Aggregation**: Executes Lucene full-text + HNSW/embedding vector search across both Clinical Concepts and DICOM entities for the rewritten query and synthesized phrases, aggregating discovered matches beneath deterministic hits at discounted probabilities (`<= 0.85`).
+4. **LLM Alternate Phrase Synthesis (`gemini-3.1-flash-lite`)**: Uses the active `inference-v1` `LLM_Config` via Genkit (`expand_with_llm=True` by default, with graceful fallback if offline) to synthesize medical/DICOM synonyms (`nlu.synthesized_phrases`).
+5. **Discounted Hybrid Aggregation**: Executes Neo4j Lucene full-text retrieval (`concept_fulltext_idx`, `dicom_element_fulltext_idx`, `dicom_structure_fulltext_idx`) followed by local in-memory runtime vector embedding cosine reranking across both Clinical Concepts and DICOM entities for the rewritten query and synthesized phrases, aggregating discovered matches beneath deterministic hits at discounted probabilities (`<= 0.85`).
 
 ```python
 from gosmart_dictionary_service.model.search import ResponseFormat, SearchEntityType
@@ -212,6 +215,10 @@ Interactive Jupyter playgrounds:
   - **Natural-Language & Explorer (`/web`-mirrored)**: `search_dictionary`, `ask_dictionary_ai`, `inspect_entity`
   - **Granular `SearchService` & Ontology**: `lookup_concept`, `lookup_dicom`, `find_related_concepts`, `expand_descendants`, `crosswalk_codes`, `check_subsumption`
   - **Session, Health & Admin `:LLM_Config`**: `manage_mcp_session`, `dictionary_health_check`, `list_llm_configurations`, `get_llm_configuration`, `upsert_llm_configuration` *(admin)*, `delete_llm_configuration` *(admin)*
+- **Demonstration Usage Quota (Free Tier)**:
+  - Free (`PUBLIC`) users receive `GOSMART_DS_LIMIT_PER_5H` (default `100`) LLM/embedding-invoking queries per 5-hour window (`:User.limit_rate_per_5h` remaining balance and `:User.limit_reset_epoch` UTC Unix reset timestamp, refilled automatically on login and authenticated requests).
+  - Only natural-language search and AI chat queries consume 1 unit per user query (`POST /api/v1/chat`, `POST /chat`, `GET /explore?q=...`, and authenticated remote MCP `search_dictionary` / `ask_dictionary_ai`). API key management, deterministic code/tag lookups (`lookup_concept`, `lookup_dicom`), entity drill-downs (`GET /explore?id=...` / `?code=...`, `inspect_entity`), ontology traversals, and local CLI `stdio` MCP sessions are unmetered.
+  - When exhausted, metered endpoints return `HTTP 429 Too Many Requests` (`Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`) and the web portal renders the exact refill time in the user's local browser timezone.
 
 Signed-in users can generate ready-to-use MCP configuration snippets (with target file paths, **Copy JSON**, and **Download JSON**) directly on `/keys#mcp-setup` for **Cursor** (`url` in `mcp.json`), **Claude Code** (`type: "http"` + `url` in `.mcp.json`), **Claude Desktop** (`mcp-remote` in `claude_desktop_config.json`), **Gemini CLI** (`httpUrl` in `settings.json`), and **Antigravity** (`serverUrl` in `mcp_config.json`).
 
@@ -242,13 +249,15 @@ Example MCP client configuration (Streamable HTTP or local `stdio`):
   - Email Verification: <http://127.0.0.1:8081/verify-email>
   - Log In: <http://127.0.0.1:8081/login>
   - API Key Management & MCP Client Setup: <http://127.0.0.1:8081/keys> (includes interactive **Connect an MCP Agent** configurator with target file paths, Copy JSON, and Download JSON for Cursor, Claude Code, Claude Desktop, Gemini CLI, and Antigravity)
-  - Grounded Dictionary AI Chat: <http://127.0.0.1:8081/chat> (unified Clinical + DICOM NLU grounding with scope selector, related-concept toggle, and collapsible tabular FHIR citations)
-  - Ontology & Dictionary Explorer: <http://127.0.0.1:8081/explore> (entity drill-down inspector with FHIR coding macros, categorized relationship tables, and Graph-UI-ready neighborhood JSON)
+  - Grounded Dictionary AI Chat: <http://127.0.0.1:8081/chat> (unified Clinical + DICOM NLU grounding with scope selector, related-concept toggle, collapsible tabular FHIR citations, live remaining query counter, and local-time quota reset banner)
+  - Ontology & Dictionary Explorer: <http://127.0.0.1:8081/explore> (entity drill-down inspector with FHIR coding macros, categorized relationship tables, Graph-UI-ready neighborhood JSON, and unmetered code/neighborhood drill-downs)
+  - Terms of Use: <http://127.0.0.1:8081/terms-of-use> (public legal notice emphasizing non-clinical open-source technical demonstration, no resale/API proxying, and terminology attribution)
+  - Privacy Policy: <http://127.0.0.1:8081/privacy-policy> (public privacy policy with explicit do-not-submit-PHI notice and compliance contact)
 - **REST API & MCP Endpoints**:
   - Interactive API docs: <http://127.0.0.1:8081/docs>
   - Health endpoint: <http://127.0.0.1:8081/api/v1/health>
   - Auth & API Keys: `/api/v1/auth/register`, `/api/v1/auth/verify-email`, `/api/v1/auth/login`, `/api/v1/auth/me`, `/api/v1/auth/keys`
-  - AI Chat: `POST /api/v1/chat` (supports `scope` = `auto` | `clinical` | `dicom`, `include_related`, NLU routing metadata, warnings, and drill-down citations; authenticated via session cookie, JWT Bearer token, or `X-API-Key`)
+  - AI Chat: `POST /api/v1/chat` (supports `scope` = `auto` | `clinical` | `dicom`, `include_related`, NLU routing metadata, warnings, drill-down citations, `quota` metadata, and `X-RateLimit-*` / `429 Retry-After` headers; authenticated via session cookie, JWT Bearer token, or `X-API-Key`)
   - MCP Streamable HTTP: `POST /mcp` (and `/mcp/`)
   - MCP SSE: `GET /mcp-sse/sse` & `POST /mcp-sse/messages/`
 
@@ -258,10 +267,20 @@ the IDE HTTP client against a running server.
 ## Development
 
 ```bash
-uv run pytest            # run the test suite
-uv run ruff check .      # lint
-uv run ruff format .     # format
+uv run pytest tests/unit         # run isolated unit tests (no external DB/LLM required)
+uv run pytest                    # run full suite (integration tests auto-skip when Neo4j is offline)
+uv run ruff check .              # lint
+uv run ruff format --check .     # verify formatting
+uv run ruff format .             # auto-format
 ```
+
+### Continuous Integration (GitHub Actions)
+
+[`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on `ubuntu-latest` (Linux only) for every **pull request** and **push** targeting `dev` (staging) or `main` (release):
+
+1. Installs all dependency groups reproducibly with `uv sync --locked --all-groups` (Python `3.14`).
+2. Runs `uv run ruff check .` and `uv run ruff format --check .`.
+3. Runs `uv run pytest tests/unit -v`.
 
 ## Documentation site
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, LiteralString, Optional, Tuple, cast
@@ -16,7 +16,6 @@ from gosmart_dictionary_service.core.config import Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
 from gosmart_dictionary_service.db.schema_loader import apply_schema_sync
-from gosmart_dictionary_service.model.actor_message import EmbeddingItem
 from gosmart_dictionary_service.model.clinical import (
     DEFAULT_CLINICAL_VOCABULARIES,
     DEFAULT_SYNONYM_LANGUAGE_IDS,
@@ -31,14 +30,7 @@ from gosmart_dictionary_service.model.clinical import (
     parse_athena_date,
     resolve_code_system_uri,
 )
-from gosmart_dictionary_service.model.embedding import DictionaryEmbeddingFieldTag
-from gosmart_dictionary_service.model.llm_config import DEFAULT_EMBEDDING_CONFIG_TAG
-from gosmart_dictionary_service.service.embedding_service import (
-    EmbeddingBatchReport,
-    EmbeddingService,
-)
 from gosmart_dictionary_service.service.system_service import (
-    DEFAULT_GROUP_NAME,
     SystemService,
     normalize_test_id,
 )
@@ -120,47 +112,9 @@ class ClinicalTermsIngestionOptions(BaseModel):
         default=False,
         description="Bootstrap System + GoSmart Health Group + default LLM_Config before ingesting",
     )
-    compute_embeddings: bool = Field(
-        default=False,
-        description="Compute and persist :Embedding nodes for ingested :Concept nodes",
-    )
-    embed_standard_only: bool = Field(
-        default=True,
-        description="Restrict automatic embeddings to valid Standard ('S') or Classification ('C') concepts",
-    )
-    embed_synonyms: bool = Field(
-        default=False,
-        description="Also emit separate :Embedding items for concept synonyms",
-    )
-    embedding_tag: str = Field(
-        default=DEFAULT_EMBEDDING_CONFIG_TAG,
-        description="LLM_Config purpose tag for embedding computation",
-    )
-    embedding_group_code: Optional[str] = Field(
-        default=None,
-        description="Optional Group code override for resolving embedding LLM_Config",
-    )
-    embedding_group_name: Optional[str] = Field(
-        default=DEFAULT_GROUP_NAME,
-        description="Sponsoring Group name for resolving embedding LLM_Config",
-    )
-    embedding_batch_size: int = Field(default=64, gt=0, description="Texts per embedding provider batch")
-    embedding_dispatch_chunk_size: int = Field(
-        default=1000,
-        gt=0,
-        description="Maximum EmbeddingItem entries dispatched per chunk to EmbeddingActor",
-    )
-    skip_existing_embeddings: bool = Field(
-        default=True,
-        description="Skip re-embedding nodes whose text has not changed",
-    )
-    use_contextual_embedding_text: bool = Field(
-        default=True,
-        description="Prefix embedding text with vocabulary, domain, and code context",
-    )
     dry_run: bool = Field(
         default=False,
-        description="Stream and validate CSV files without writing to Neo4j or computing embeddings",
+        description="Stream and validate CSV files without writing to Neo4j",
     )
 
     @field_validator("source_dir", mode="before")
@@ -226,14 +180,6 @@ class ClinicalTermsIngestionReport(BaseModel):
         description="Counts of skipped rows by reason (vocab filter, self-loops, mirror edges, etc.)",
     )
     synonyms_attached: int = Field(default=0, description="Total deduplicated synonyms attached to ingested Concepts")
-    embedding_candidates_count: int = Field(
-        default=0,
-        description="Total embeddable (Concept, DISPLAY|SYNONYM) text items extracted",
-    )
-    embedding_report: Optional[EmbeddingBatchReport] = Field(
-        default=None,
-        description="Aggregated embedding summary when compute_embeddings=True and dry_run=False",
-    )
     duration_ms: float = Field(default=0.0, description="Total elapsed duration in milliseconds")
 
 
@@ -510,64 +456,6 @@ def _load_synonyms_for_selected(
     return synonyms
 
 
-def build_concept_embedding_items(
-    *,
-    concept_id: str,
-    vocabulary_id: str,
-    domain_id: str,
-    code: str,
-    display: str,
-    synonyms: Sequence[str],
-    contextual: bool = True,
-    embed_synonyms: bool = False,
-) -> List[EmbeddingItem]:
-    """Build ``EmbeddingItem`` payloads for a single clinical ``:Concept`` node."""
-    items: List[EmbeddingItem] = []
-    if display:
-        display_text = f"{vocabulary_id} {domain_id} ({code}): {display}" if contextual else display
-        items.append(
-            EmbeddingItem(
-                target_node_id=concept_id,
-                target_label="Concept",
-                target_field_tag=DictionaryEmbeddingFieldTag.DISPLAY,
-                text=display_text,
-            )
-        )
-    if embed_synonyms and synonyms:
-        joined = "; ".join(synonyms[:10])
-        syn_text = f"{vocabulary_id} {domain_id} ({code}) synonyms: {joined}" if contextual else joined
-        items.append(
-            EmbeddingItem(
-                target_node_id=concept_id,
-                target_label="Concept",
-                target_field_tag=DictionaryEmbeddingFieldTag.SYNONYM,
-                text=syn_text,
-            )
-        )
-    return items
-
-
-def _merge_embedding_reports(
-    acc: Optional[EmbeddingBatchReport],
-    part: EmbeddingBatchReport,
-) -> EmbeddingBatchReport:
-    """Combine chunk-level ``EmbeddingBatchReport`` summaries into a single aggregate report."""
-    if acc is None:
-        return part.model_copy(deep=True)
-    return EmbeddingBatchReport(
-        total_items=acc.total_items + part.total_items,
-        embedded_count=acc.embedded_count + part.embedded_count,
-        skipped_existing_count=acc.skipped_existing_count + part.skipped_existing_count,
-        persisted_count=acc.persisted_count + part.persisted_count,
-        model_tag=part.model_tag or acc.model_tag,
-        provider=part.provider or acc.provider,
-        model=part.model or acc.model,
-        dimensions=part.dimensions or acc.dimensions,
-        test_id=acc.test_id or part.test_id,
-        duration_ms=round(acc.duration_ms + part.duration_ms, 2),
-    )
-
-
 def _code_system_to_row(node: CodeSystemNode, *, acted_by: str, test_id: Optional[str]) -> Dict[str, Any]:
     raw_props = node.to_neo4j_properties()
     domain_props = {k: v for k, v in raw_props.items() if k not in _AUDIT_KEYS}
@@ -587,17 +475,11 @@ class ClinicalTermsIngesterService:
         *,
         client: Optional[Neo4jClient] = None,
         system_service: Optional[SystemService] = None,
-        embedding_service: Optional[EmbeddingService] = None,
         settings: Optional[Settings] = None,
     ) -> None:
         self.client = client or neo4j_client
         self.settings = settings or get_settings()
         self.system_service = system_service or SystemService(client=self.client)
-        self.embedding_service = embedding_service or EmbeddingService(
-            client=self.client,
-            llm_config_service=self.system_service.llm_service,
-            settings=self.settings,
-        )
 
     def _write_code_systems_sync(
         self,
@@ -639,33 +521,9 @@ class ClinicalTermsIngesterService:
 
         return int(self.client.execute_write_tx_sync(_tx))
 
-    def _dispatch_embedding_chunk(
-        self,
-        items: List[EmbeddingItem],
-        options: ClinicalTermsIngestionOptions,
-        norm_test_id: Optional[str],
-        embed_callback: Optional[Callable[[List[EmbeddingItem], ClinicalTermsIngestionOptions], EmbeddingBatchReport]],
-    ) -> EmbeddingBatchReport:
-        if embed_callback is not None:
-            return embed_callback(items, options)
-        return self.embedding_service.embed_items_sync(
-            items,
-            tag=options.embedding_tag,
-            group_code=options.embedding_group_code,
-            group_name=options.embedding_group_name,
-            batch_size=options.embedding_batch_size,
-            skip_existing=options.skip_existing_embeddings,
-            test_id=norm_test_id,
-            acted_by=options.acted_by,
-        )
-
     def ingest_sync(
         self,
         options: ClinicalTermsIngestionOptions,
-        *,
-        embed_callback: Optional[
-            Callable[[List[EmbeddingItem], ClinicalTermsIngestionOptions], EmbeddingBatchReport]
-        ] = None,
     ) -> ClinicalTermsIngestionReport:
         """Synchronously stream and ingest OHDSI Athena clinical terminologies into Neo4j."""
         start_time = time.perf_counter()
@@ -763,9 +621,6 @@ class ClinicalTermsIngesterService:
         concept_id_map: Dict[int, str] = {}
         ingested_vocabs: set[str] = set()
         concept_batch: List[Dict[str, Any]] = []
-        embedding_buffer: List[EmbeddingItem] = []
-        embedding_candidates_count = 0
-        embedding_report: Optional[EmbeddingBatchReport] = None
         synonyms_attached = 0
         concepts_scanned = 0
         concepts_accepted = 0
@@ -784,7 +639,7 @@ class ClinicalTermsIngesterService:
         )
 
         def _flush_concept_batch() -> None:
-            nonlocal concept_batch, embedding_buffer, embedding_report
+            nonlocal concept_batch
             if not concept_batch:
                 return
             if options.dry_run:
@@ -795,15 +650,6 @@ class ClinicalTermsIngesterService:
                 node_counts["Concept"] += c_written
                 relation_counts["BELONGS_TO_SYSTEM"] += l_written
             concept_batch = []
-
-            if (
-                options.compute_embeddings
-                and not options.dry_run
-                and len(embedding_buffer) >= options.embedding_dispatch_chunk_size
-            ):
-                part = self._dispatch_embedding_chunk(embedding_buffer, options, norm_test_id, embed_callback)
-                embedding_report = _merge_embedding_reports(embedding_report, part)
-                embedding_buffer = []
 
         for col, row in _iter_tsv_rows(concept_path, concept_required):
             concepts_scanned += 1
@@ -899,23 +745,6 @@ class ClinicalTermsIngesterService:
             ingested_vocabs.add(vid)
             concepts_accepted += 1
 
-            # Extract embedding candidates when eligible
-            eligible_for_embed = (inv is None and std in ("S", "C")) if options.embed_standard_only else True
-            if eligible_for_embed:
-                items = build_concept_embedding_items(
-                    concept_id=node_id,
-                    vocabulary_id=vid,
-                    domain_id=did,
-                    code=code,
-                    display=display,
-                    synonyms=syns,
-                    contextual=options.use_contextual_embedding_text,
-                    embed_synonyms=options.embed_synonyms,
-                )
-                embedding_candidates_count += len(items)
-                if options.compute_embeddings and not options.dry_run:
-                    embedding_buffer.extend(items)
-
             if len(concept_batch) >= options.batch_size:
                 _flush_concept_batch()
 
@@ -930,12 +759,6 @@ class ClinicalTermsIngesterService:
                 break
 
         _flush_concept_batch()
-
-        # Flush any remaining buffered embeddings (all Concept nodes are now persisted)
-        if options.compute_embeddings and not options.dry_run and embedding_buffer:
-            part = self._dispatch_embedding_chunk(embedding_buffer, options, norm_test_id, embed_callback)
-            embedding_report = _merge_embedding_reports(embedding_report, part)
-            embedding_buffer = []
 
         # Free Pass 2/3 auxiliary dicts before streaming 11.6M relationship rows
         synonyms_by_cid.clear()
@@ -1093,8 +916,6 @@ class ClinicalTermsIngesterService:
             total_nodes=sum(node_counts.values()),
             total_relations=sum(relation_counts.values()),
             synonyms_attached=synonyms_attached,
-            embedding_candidates=embedding_candidates_count,
-            embeddings_persisted=embedding_report.persisted_count if embedding_report else 0,
             test_id=norm_test_id,
             duration_ms=duration_ms,
         )
@@ -1108,8 +929,6 @@ class ClinicalTermsIngesterService:
             relation_counts=relation_counts,
             skipped_counts=skipped_counts,
             synonyms_attached=synonyms_attached,
-            embedding_candidates_count=embedding_candidates_count,
-            embedding_report=embedding_report,
             duration_ms=duration_ms,
         )
 
@@ -1131,7 +950,6 @@ clinical_terms_ingester_service = ClinicalTermsIngesterService()
 __all__ = [
     "ClinicalTermsIngestionOptions",
     "ClinicalTermsIngestionReport",
-    "build_concept_embedding_items",
     "ClinicalTermsIngesterService",
     "clinical_terms_ingester_service",
 ]

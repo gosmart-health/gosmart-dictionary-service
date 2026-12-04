@@ -1,9 +1,8 @@
-"""Unit tests for Phase 1 platform backbone: System, Group, LLM_Config, Embedding, schema loader, and services."""
+"""Unit tests for Phase 1 platform backbone: System, Group, LLM_Config, schema loader, and services."""
 
 from __future__ import annotations
 
 import asyncio
-import math
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -27,19 +26,16 @@ from gosmart_dictionary_service.db.schema_loader import (
     load_schema_statements,
 )
 from gosmart_dictionary_service.model.auth import BelongsToRelation, GroupNode
-from gosmart_dictionary_service.model.embedding import (
-    DEFAULT_EMBEDDING_VECTOR_DIMENSIONS,
-    DictionaryEmbeddingFieldTag,
-    Embedding,
-    EmbedsRelation,
-)
+from gosmart_dictionary_service.model.embedding import DEFAULT_EMBEDDING_VECTOR_DIMENSIONS
 from gosmart_dictionary_service.model.llm_config import (
     DEFAULT_EMBEDDING_CONFIG_TAG,
     DEFAULT_INFERENCE_CONFIG_TAG,
+    GOOGLE_AI_API_KEY_ENV_REF,
     VERTEX_AI_API_KEY_ENV_REF,
     LLM_Config,
     build_default_embedding_llm_config,
     build_default_inference_llm_config,
+    resolve_provider_api_key,
 )
 from gosmart_dictionary_service.model.system import DEFAULT_SYSTEM_SERIAL_NUMBER, SystemNode
 from gosmart_dictionary_service.service.llm_config_service import LLMConfigService
@@ -55,12 +51,12 @@ from tests.conftest import make_test_settings
 
 def test_settings_default_llm_and_embedding_values() -> None:
     settings = make_test_settings()
-    assert settings.VECTOR_EMBED_PROVIDER == "ollama"
-    assert settings.VECTOR_EMBED_MODEL == "embeddinggemma-2:270m"
-    assert settings.VECTOR_EMBED_DIMENSIONS == 768
+    assert settings.VECTOR_EMBED_PROVIDER == "googleai"
+    assert settings.VECTOR_EMBED_MODEL == "gemini-embedding-2"
+    assert settings.VECTOR_EMBED_DIMENSIONS == DEFAULT_EMBEDDING_VECTOR_DIMENSIONS == 768
     assert settings.VECTOR_EMBED_TAG == DEFAULT_EMBEDDING_CONFIG_TAG
-    assert settings.INFERENCE_PROVIDER == "ollama"
-    assert settings.INFERENCE_MODEL == "gemma4:e2b"
+    assert settings.INFERENCE_PROVIDER == "googleai"
+    assert settings.INFERENCE_MODEL == "gemini-3.1-flash-lite"
     assert settings.INFERENCE_TAG == DEFAULT_INFERENCE_CONFIG_TAG
     assert settings.VERTEX_AI_LOCATION == "us-central1"
 
@@ -105,15 +101,26 @@ def test_llm_api_key_encryption_masking_and_env_resolution(monkeypatch: pytest.M
     monkeypatch.setenv("CUSTOM_TEST_LLM_KEY", "env-key-999")
     assert resolve_llm_api_key("${CUSTOM_TEST_LLM_KEY}") == "env-key-999"
 
-    # Resolve ${GOSMART_DS_VERTEX_AI_API_KEY} via Settings fallback even when unset in os.environ
+    # Resolve Vertex AI & Google AI Studio placeholders via Settings fallback
     monkeypatch.delenv("GOSMART_DS_VERTEX_AI_API_KEY", raising=False)
-    fake_settings = make_test_settings(VERTEX_AI_API_KEY=SecretStr("from-dotenv-settings"))
+    monkeypatch.delenv("GOSMART_DS_GOOGLE_AI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    fake_settings = make_test_settings(
+        VERTEX_AI_API_KEY=SecretStr("from-dotenv-settings"),
+        GOOGLE_AI_API_KEY=SecretStr("from-googleai-dotenv"),
+    )
     get_settings.cache_clear()
     monkeypatch.setattr("gosmart_dictionary_service.core.security.get_settings", lambda: fake_settings)
     try:
         assert resolve_llm_api_key(VERTEX_AI_API_KEY_ENV_REF) == "from-dotenv-settings"
+        assert resolve_llm_api_key(GOOGLE_AI_API_KEY_ENV_REF) == "from-googleai-dotenv"
+        assert resolve_llm_api_key("${GEMINI_API_KEY}") == "from-googleai-dotenv"
     finally:
         get_settings.cache_clear()
+
+    # GEMINI_API_KEY env alias populates Settings.GOOGLE_AI_API_KEY
+    monkeypatch.setenv("GEMINI_API_KEY", "alias-gemini-secret")
+    assert make_test_settings().GOOGLE_AI_API_KEY.get_secret_value() == "alias-gemini-secret"
 
 
 def test_system_and_group_deterministic_identity_and_test_id_isolation() -> None:
@@ -189,6 +196,30 @@ def test_llm_config_builders_for_ollama_and_cloud_gemini() -> None:
     assert cloud_infer.api_key == VERTEX_AI_API_KEY_ENV_REF
     assert cloud_infer.url == ""
 
+    # Default Google AI Studio settings prefer ${GOSMART_DS_GOOGLE_AI_API_KEY}
+    googleai_settings = make_test_settings(
+        GOOGLE_AI_API_KEY=SecretStr("studio-secret"),
+        VERTEX_AI_API_KEY=SecretStr("vertex-secret"),
+    )
+    gai_embed = build_default_embedding_llm_config(group_id, settings=googleai_settings)
+    gai_infer = build_default_inference_llm_config(group_id, settings=googleai_settings)
+    assert gai_embed.provider == "googleai"
+    assert gai_embed.model == "gemini-embedding-2"
+    assert gai_embed.dimensions == 768
+    assert gai_embed.api_key == GOOGLE_AI_API_KEY_ENV_REF
+    assert gai_infer.provider == "googleai"
+    assert gai_infer.model == "gemini-3.1-flash-lite"
+    assert gai_infer.api_key == GOOGLE_AI_API_KEY_ENV_REF
+
+    # Empty api_key on googleai LLM_Config falls back via resolve_provider_api_key
+    blank_key_cfg = gai_embed.model_copy(update={"api_key": ""})
+    assert resolve_provider_api_key(blank_key_cfg, googleai_settings) == "studio-secret"
+    vertex_only_settings = make_test_settings(
+        GOOGLE_AI_API_KEY=None,
+        VERTEX_AI_API_KEY=SecretStr("vertex-fallback"),
+    )
+    assert resolve_provider_api_key(blank_key_cfg, vertex_only_settings) == "vertex-fallback"
+
     with pytest.raises(ValidationError):
         LLM_Config(
             tag="bad-dims",
@@ -199,60 +230,9 @@ def test_llm_config_builders_for_ollama_and_cloud_gemini() -> None:
         )
 
 
-def test_embedding_and_embeds_relation_with_dictionary_field_tags() -> None:
-    vec = [1.0 / math.sqrt(DEFAULT_EMBEDDING_VECTOR_DIMENSIONS)] * DEFAULT_EMBEDDING_VECTOR_DIMENSIONS
-    emb_name = Embedding(
-        modelTag=DEFAULT_EMBEDDING_CONFIG_TAG,
-        vector=vec,
-        text="Patient's Name",
-        targetFieldTag=DictionaryEmbeddingFieldTag.NAME,
-        target_node_id="elem-00100010",
-    )
-    emb_desc = Embedding(
-        modelTag=DEFAULT_EMBEDDING_CONFIG_TAG,
-        vector=vec,
-        text="Patient's full legal name.",
-        targetFieldTag=DictionaryEmbeddingFieldTag.DESCRIPTION,
-        target_node_id="elem-00100010",
-    )
-    assert emb_name.size == 768
-    assert emb_name.targetFieldTag == "NAME"
-    assert emb_desc.targetFieldTag == "DESCRIPTION"
-    assert emb_name.id == Embedding.compute_target_scoped_id(
-        "elem-00100010", DEFAULT_EMBEDDING_CONFIG_TAG, DictionaryEmbeddingFieldTag.NAME
-    )
-    assert emb_name.id != emb_desc.id
-
-    emb_test = Embedding(
-        modelTag=DEFAULT_EMBEDDING_CONFIG_TAG,
-        vector=vec,
-        text="Patient's Name",
-        targetFieldTag=DictionaryEmbeddingFieldTag.NAME,
-        target_node_id="elem-00100010",
-        test_id="test_embed_iso",
-    )
-    assert emb_test.id != emb_name.id
-
-    rel = EmbedsRelation(
-        start_node_id=emb_name.id,
-        end_node_id="elem-00100010",
-        aspect=DictionaryEmbeddingFieldTag.NAME,
-    )
-    assert rel.aspect == "NAME"
-
-    with pytest.raises(ValidationError):
-        Embedding(
-            modelTag="embedding-v1",
-            vector=[0.1, float("nan")],
-            text="Invalid",
-            targetFieldTag=DictionaryEmbeddingFieldTag.NAME,
-        )
-
-
 def test_schema_loader_parses_all_allowlisted_scripts_and_executes() -> None:
     assert SCHEMA_SCRIPT_FILES == (
         "system_schema.cypher",
-        "embedding_schema.cypher",
         "dicom_schema.cypher",
         "clinical_schema.cypher",
     )
@@ -261,13 +241,14 @@ def test_schema_loader_parses_all_allowlisted_scripts_and_executes() -> None:
     assert sources == set(SCHEMA_SCRIPT_FILES)
     assert len(statements) > 30
 
-    # Verify System, Embedding, and DICOM constraints and full-text indexes are present
+    # Verify System, DICOM, and Clinical constraints and full-text indexes are present
     joined = "\n".join(stmt.statement for stmt in statements)
     assert "llm_config_sys_id_unique" in joined
-    assert "embedding_vector_idx" in joined
+    assert "embedding_vector_idx" not in joined
     assert "dicom_element_id_unique" in joined
     assert "dicom_element_fulltext_idx" in joined
     assert "dicom_structure_fulltext_idx" in joined
+    assert "DicomConfidentialityProfile" in joined
     assert "code_system_id_unique" in joined
     assert "concept_id_unique" in joined
     assert "concept_fulltext_idx" in joined

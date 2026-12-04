@@ -19,7 +19,15 @@ from gosmart_dictionary_service.model.search import (
 )
 from gosmart_dictionary_service.service.nlu_service import ClinicalNLUService
 from gosmart_dictionary_service.service.search_service import (
+    _CONCEPT_FULLTEXT_CYPHER,
+    _DICOM_ELEMENT_FULLTEXT_CYPHER,
+    _DICOM_STRUCTURE_FULLTEXT_CYPHER,
+    _DICOM_STRUCTURE_RELATED_CYPHER,
+    _LOOKUP_DICOM_BY_ID_CYPHER,
+    _LOOKUP_DICOM_STRUCTURE_BY_CODE_CYPHER,
     SearchService,
+    _build_dicom_candidate_embedding_text,
+    _compute_fulltext_index_limit,
     build_lucene_query,
     cosine_similarity,
 )
@@ -66,10 +74,19 @@ class _FakeEmbeddingService:
         self._vectors_by_substring = vectors_by_substring or {}
         self._fail = fail
         self.calls: List[List[str]] = []
+        self.task_types: List[str] = []
 
-    async def compute_vectors(self, texts: Sequence[str], config: LLM_Config) -> List[List[float]]:
-        del config
+    async def compute_vectors(
+        self,
+        texts: Sequence[str],
+        config: LLM_Config,
+        *,
+        task_type: str = "RETRIEVAL_DOCUMENT",
+        titles: Optional[Sequence[Optional[str]]] = None,
+    ) -> List[List[float]]:
+        del config, titles
         self.calls.append(list(texts))
+        self.task_types.append(task_type)
         if self._fail:
             raise RuntimeError("Ollama connection refused")
         out: List[List[float]] = []
@@ -212,6 +229,7 @@ def test_search_clinical_parent_convergence_and_embedding_rerank() -> None:
     compact_wire = resp.to_wire(ResponseFormat.COMPACT)
     assert compact_wire["hits"][0]["macro"] == "http://snomed.info/sct|233604007|Pneumonia"
     assert "nlu" not in compact_wire
+    assert fake_emb.task_types == ["RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT"]
 
 
 def test_search_graceful_fallback_when_embedding_provider_offline() -> None:
@@ -394,11 +412,6 @@ def test_exact_code_triggers_reverse_lookup_llm_expansion_and_discounted_hybrid_
         "coding_macro": "http://gosmart.health/terminology/dicom-tag|00180050|Slice Thickness",
         "lexical_score": 11.5,
     }
-    dicom_elem_vec = {
-        **dicom_elem_lex,
-        "code": "00180050",
-        "vector_score": 0.91,
-    }
 
     fake_client = _FakeNeo4jClient(
         {
@@ -411,7 +424,6 @@ def test_exact_code_triggers_reverse_lookup_llm_expansion_and_discounted_hybrid_
                 related_clinical,
             ],
             "dicom_element_fulltext_idx": [dicom_elem_lex],
-            "embedding_vector_idx": [dicom_elem_vec],
         }
     )
     fake_emb = _FakeEmbeddingService(
@@ -419,6 +431,7 @@ def test_exact_code_triggers_reverse_lookup_llm_expansion_and_discounted_hybrid_
             "ct chest": [0.95, 0.31, 0.0],
             "thoracic": [0.93, 0.36, 0.0],
             "24627-2": [0.92, 0.39, 0.0],
+            "0018,0050": [0.91, 0.41, 0.0],
         }
     )
     nlu = ClinicalNLUService(
@@ -459,7 +472,8 @@ def test_exact_code_triggers_reverse_lookup_llm_expansion_and_discounted_hybrid_
     dicom_hit = discovered_by_code["00180050"]
     assert dicom_hit.entity_type == SearchEntityType.DICOM_ELEMENT
     assert MatchSource.FULLTEXT in dicom_hit.match_sources
-    assert MatchSource.VECTOR in dicom_hit.match_sources
+    assert MatchSource.HYBRID in dicom_hit.match_sources
+    assert dicom_hit.vector_score is not None and dicom_hit.vector_score > 0.90
 
     # Verify phrases were batch-embedded in a single initial compute_vectors call
     assert fake_emb.calls[0] == [
@@ -467,6 +481,8 @@ def test_exact_code_triggers_reverse_lookup_llm_expansion_and_discounted_hybrid_
         "thoracic computed tomography screening",
         "chest CT slice thickness",
     ]
+    assert fake_emb.task_types[0] == "RETRIEVAL_QUERY"
+    assert all(t == "RETRIEVAL_DOCUMENT" for t in fake_emb.task_types[1:])
 
 
 def test_unknown_code_and_unloaded_schema_guardrails_in_search_service() -> None:
@@ -589,3 +605,248 @@ def test_inspect_entity_builds_neighborhood_nodes_and_edges_for_concept_and_dico
     )
     assert url.startswith("/explore?")
     assert "vocab=LOINC" in url
+
+
+def test_cypher25_search_queries_use_native_search_clause() -> None:
+    for query, idx_name in (
+        (_CONCEPT_FULLTEXT_CYPHER, "concept_fulltext_idx"),
+        (_DICOM_ELEMENT_FULLTEXT_CYPHER, "dicom_element_fulltext_idx"),
+        (_DICOM_STRUCTURE_FULLTEXT_CYPHER, "dicom_structure_fulltext_idx"),
+    ):
+        assert "CALL db.index." not in query
+        assert "SEARCH " in query
+        assert f"FULLTEXT INDEX {idx_name}" in query
+        assert "LIMIT $index_limit" in query
+        assert "SCORE AS score" in query
+
+
+def test_dicom_queries_use_dynamic_modality_lookup() -> None:
+    for query, expr in (
+        (_LOOKUP_DICOM_BY_ID_CYPHER, "properties(n)['modality']"),
+        (_LOOKUP_DICOM_STRUCTURE_BY_CODE_CYPHER, "properties(n)['modality']"),
+        (_DICOM_STRUCTURE_FULLTEXT_CYPHER, "properties(n)['modality']"),
+        (_DICOM_STRUCTURE_RELATED_CYPHER, "properties(s)['modality']"),
+    ):
+        assert ".modality" not in query
+        assert expr in query
+
+
+def test_compute_fulltext_index_limit_headroom_scaling() -> None:
+    assert _compute_fulltext_index_limit(0) == 250
+    assert _compute_fulltext_index_limit(40) == 250
+    assert _compute_fulltext_index_limit(100) == 500
+    assert _compute_fulltext_index_limit(40, has_filters=True) == 2_500
+    assert _compute_fulltext_index_limit(200, has_filters=True) == 5_000
+    assert _compute_fulltext_index_limit(40, test_id="test_case") == 20_000
+    assert _compute_fulltext_index_limit(10_000, test_id="test_case") == 100_000
+
+
+def test_search_passes_index_limit_for_clinical_and_dicom_fulltext() -> None:
+    fake_client = _FakeNeo4jClient({})
+    nlu = ClinicalNLUService(client=fake_client, synthesize_fn=lambda *_: [])  # type: ignore[arg-type]
+    svc = SearchService(client=fake_client, embedding_service=_FakeEmbeddingService(), nlu_service=nlu)  # type: ignore[arg-type]
+    svc.llm_config_service = _FakeLLMConfigService(_make_dummy_llm_config())  # type: ignore[assignment]
+
+    # Unfiltered clinical search (limit=10 -> per_phrase_limit=20 -> candidate_limit=100 -> index_limit=500)
+    svc.search_sync(
+        "acute pneumonia",
+        entity_types=[SearchEntityType.CONCEPT],
+        rerank_with_embeddings=False,
+        expand_with_llm=False,
+        limit=10,
+    )
+    concept_calls = [(q, p) for q, p in fake_client.calls if "concept_fulltext_idx" in q]
+    assert len(concept_calls) == 1
+    assert concept_calls[0][1]["index_limit"] == 500
+
+    # Filtered clinical search with vocabulary + test_id scales headroom up
+    fake_client.calls.clear()
+    svc.search_sync(
+        "acute pneumonia",
+        entity_types=[SearchEntityType.CONCEPT],
+        vocabularies=["LOINC"],
+        rerank_with_embeddings=False,
+        expand_with_llm=False,
+        limit=10,
+        test_id="unit_test_isolation",
+    )
+    concept_calls = [(q, p) for q, p in fake_client.calls if "concept_fulltext_idx" in q]
+    assert len(concept_calls) == 1
+    assert concept_calls[0][1]["index_limit"] == 20_000
+
+    # DICOM element + structure subset passes index_limit to both full-text queries
+    fake_client.calls.clear()
+    svc.search_sync(
+        "slice thickness",
+        entity_types=[SearchEntityType.DICOM_ELEMENT, SearchEntityType.DICOM_MODULE],
+        rerank_with_embeddings=False,
+        expand_with_llm=False,
+        limit=5,
+    )
+    elem_calls = [(q, p) for q, p in fake_client.calls if "dicom_element_fulltext_idx" in q]
+    struct_calls = [(q, p) for q, p in fake_client.calls if "dicom_structure_fulltext_idx" in q]
+    assert len(elem_calls) == 1
+    assert elem_calls[0][1]["index_limit"] == 250
+    assert len(struct_calls) == 1
+    assert struct_calls[0][1]["index_limit"] == 2_500
+
+
+def test_build_dicom_candidate_embedding_text_covers_all_entity_types() -> None:
+    elem_txt = _build_dicom_candidate_embedding_text(
+        {
+            "entity_type": "DicomElement",
+            "tag": "(0018,0050)",
+            "keyword": "SliceThickness",
+            "vr": "DS",
+            "name": "Slice Thickness",
+            "description": "Nominal reconstructed slice thickness, in mm.",
+        }
+    )
+    assert elem_txt == (
+        "DICOM Element (0018,0050) SliceThickness [DS]: Slice Thickness | Nominal reconstructed slice thickness, in mm."
+    )
+
+    sop_txt = _build_dicom_candidate_embedding_text(
+        {
+            "entity_type": "DicomSOPClass",
+            "sop_class_uid": "1.2.840.10008.5.1.4.1.1.2",
+            "ciod_name": "CT Image",
+            "modality": "CT",
+            "name": "CT Image Storage",
+        }
+    )
+    assert sop_txt == "DICOM SOP Class 1.2.840.10008.5.1.4.1.1.2 (CT Image, Modality CT): CT Image Storage"
+
+    ciod_txt = _build_dicom_candidate_embedding_text(
+        {
+            "entity_type": "DicomCIOD",
+            "ciod_id": "ct-image",
+            "modality": "CT",
+            "name": "CT Image",
+            "description": "Computed Tomography Image IOD.",
+        }
+    )
+    assert ciod_txt == "DICOM CIOD (ct-image, Modality CT): CT Image | Computed Tomography Image IOD."
+
+    mod_txt = _build_dicom_candidate_embedding_text(
+        {
+            "entity_type": "DicomModule",
+            "module_id": "image-plane",
+            "name": "Image Plane",
+            "description": "Specifies spatial slice geometry.",
+        }
+    )
+    assert mod_txt == "DICOM Module (image-plane): Image Plane | Specifies spatial slice geometry."
+
+    macro_txt = _build_dicom_candidate_embedding_text(
+        {
+            "entity_type": "DicomMacro",
+            "macro_id": "pixel-measures",
+            "name": "Pixel Measures",
+        }
+    )
+    assert macro_txt == "DICOM Macro (pixel-measures): Pixel Measures"
+
+    conf_txt = _build_dicom_candidate_embedding_text(
+        {
+            "entity_type": "DicomConfidentialityProfile",
+            "tag": "(0010,0010)",
+            "attribute_id": "00100010",
+            "basic_profile": "Z",
+            "name": "Patient's Name",
+        }
+    )
+    assert conf_txt == "DICOM PS3.15 Confidentiality Profile (0010,0010) [00100010] (Basic Profile Z): Patient's Name"
+
+
+def test_search_dicom_hybrid_lucene_in_memory_rerank_llm_expansion_and_fallback() -> None:
+    elem_row = {
+        "id": "dicom-elem-00100010",
+        "entity_type": "DicomElement",
+        "tag": "(0010,0010)",
+        "tag_hex": "00100010",
+        "keyword": "PatientName",
+        "name": "Patient's Name",
+        "vr": "PN",
+        "vm": "1",
+        "is_retired": False,
+        "description": "Patient's full name.",
+        "system_uri": "http://gosmart.health/terminology/dicom-tag",
+        "coding_macro": "http://gosmart.health/terminology/dicom-tag|00100010|Patient's Name",
+        "lexical_score": 15.0,
+    }
+    conf_row = {
+        "id": "dicom-conf-00100010",
+        "entity_type": "DicomConfidentialityProfile",
+        "code": "00100010",
+        "attribute_id": "00100010",
+        "tag": "(0010,0010)",
+        "basic_profile": "Z",
+        "name": "Patient's Name",
+        "system_uri": "http://gosmart.health/terminology/dicom-confidentiality-profile",
+        "lexical_score": 12.0,
+    }
+    fake_client = _FakeNeo4jClient(
+        {
+            "collect(DISTINCT cs.vocabulary_id) AS code_systems": [{"code_systems": [], "has_dicom": True}],
+            "dicom_element_fulltext_idx": [elem_row],
+            "dicom_structure_fulltext_idx": [conf_row],
+        }
+    )
+    fake_emb = _FakeEmbeddingService(
+        vectors_by_substring={
+            "de-identify": [1.0, 0.0, 0.0],
+            "anonymize": [0.98, 0.19, 0.0],
+            "confidentiality profile": [0.99, 0.10, 0.0],
+            "dicom element": [0.35, 0.93, 0.0],
+        }
+    )
+    nlu = ClinicalNLUService(
+        client=fake_client,  # type: ignore[arg-type]
+        synthesize_fn=lambda *_args: ["anonymize patient name tag"],
+    )
+    svc = SearchService(client=fake_client, embedding_service=fake_emb, nlu_service=nlu)  # type: ignore[arg-type]
+    svc.llm_config_service = _FakeLLMConfigService(_make_dummy_llm_config())  # type: ignore[assignment]
+
+    resp = svc.search_sync(
+        "de-identify patient name",
+        entity_types=["dicom"],
+        expand_with_llm=True,
+        rerank_with_embeddings=True,
+        limit=5,
+    )
+    assert resp.warnings == []
+    assert resp.total_hits == 2
+    # Confidentiality profile ranks #1 via semantic vector reranking despite lower raw BM25 score
+    assert resp.hits[0].entity_type == SearchEntityType.DICOM_CONFIDENTIALITY_PROFILE
+    assert resp.hits[0].properties.get("basic_profile") == "Z"
+    assert MatchSource.FULLTEXT in resp.hits[0].match_sources
+    assert MatchSource.HYBRID in resp.hits[0].match_sources
+    assert MatchSource.LLM_EXPANSION in resp.hits[0].match_sources
+
+    # Verify candidate_vec_cache prevented re-embedding DICOM candidates on the 2nd phrase:
+    # Call 0 embeds the 2 query phrases; Call 1 embeds the 2 unique DICOM candidates; zero extra calls!
+    assert len(fake_emb.calls) == 2
+    assert len(fake_emb.calls[0]) == 2
+    assert len(fake_emb.calls[1]) == 2
+    assert fake_emb.task_types == ["RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT"]
+
+    # Graceful fallback when embedding service fails
+    failing_svc = SearchService(
+        client=fake_client,  # type: ignore[arg-type]
+        embedding_service=_FakeEmbeddingService(fail=True),  # type: ignore[arg-type]
+        nlu_service=nlu,
+    )
+    failing_svc.llm_config_service = _FakeLLMConfigService(_make_dummy_llm_config())  # type: ignore[assignment]
+    fb_resp = failing_svc.search_sync(
+        "de-identify patient name",
+        entity_types=["dicom"],
+        expand_with_llm=False,
+        rerank_with_embeddings=True,
+        limit=5,
+    )
+    assert fb_resp.total_hits == 2
+    assert fb_resp.hits[0].entity_type == SearchEntityType.DICOM_ELEMENT  # Pure BM25 order
+    assert fb_resp.hits[0].vector_score is None
+    assert MatchSource.HYBRID not in fb_resp.hits[0].match_sources
+    assert any("falling back" in w.lower() for w in fb_resp.warnings)

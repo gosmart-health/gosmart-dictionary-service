@@ -1,4 +1,4 @@
-/* Progressive-enhancement script for theme toggle, clipboard copy, Explorer loading, MCP setup, and AI Chat UX. */
+/* Progressive-enhancement script for theme toggle, clipboard copy, quota local-time display, Explorer loading, MCP setup, and AI Chat UX. */
 (function () {
   "use strict";
 
@@ -17,6 +17,135 @@
     if (scopeValue === "clinical") return "Clinical Terminologies";
     if (scopeValue === "dicom") return "DICOM Standard";
     return "Clinical & DICOM";
+  }
+
+  function formatEpochToLocalTime(epochSec) {
+    var parsed = Number(epochSec);
+    if (!Number.isFinite(parsed) || parsed <= 0) return "";
+    var dt = new Date(parsed * 1000);
+    if (Number.isNaN(dt.getTime())) return "";
+    try {
+      if (window.Intl && typeof window.Intl.DateTimeFormat === "function") {
+        return new window.Intl.DateTimeFormat(undefined, {
+          year: "numeric",
+          month: "short",
+          day: "numeric",
+          hour: "numeric",
+          minute: "2-digit",
+          timeZoneName: "short"
+        }).format(dt);
+      }
+    } catch (_err) {
+      // Fallback for older Intl implementations without dateStyle/timeStyle
+    }
+    return dt.toLocaleString();
+  }
+
+  function hydrateLocalTimeElement(el) {
+    if (!el) return;
+    var rawEpoch = el.getAttribute("data-local-epoch");
+    if (!rawEpoch) return;
+    var formatted = formatEpochToLocalTime(rawEpoch);
+    if (!formatted) return;
+    el.textContent = formatted;
+    var sec = Number(rawEpoch);
+    if (Number.isFinite(sec) && sec > 0) {
+      var iso = new Date(sec * 1000).toISOString();
+      el.setAttribute("datetime", iso);
+      el.title = "UTC: " + iso;
+    }
+  }
+
+  function hydrateAllLocalTimestamps() {
+    document.querySelectorAll("[data-local-epoch]").forEach(function (el) {
+      hydrateLocalTimeElement(el);
+    });
+  }
+
+  function applyQuotaPillAppearance(badgeEl, remaining) {
+    if (!badgeEl) return;
+    badgeEl.classList.remove("pill-info", "pill-warn", "pill-revoked");
+    if (remaining <= 0) {
+      badgeEl.classList.add("pill-revoked");
+    } else if (remaining <= 10) {
+      badgeEl.classList.add("pill-warn");
+    } else {
+      badgeEl.classList.add("pill-info");
+    }
+  }
+
+  function syncQuotaUi(quota) {
+    if (!quota || quota.is_unlimited) return;
+    var limitVal = typeof quota.limit_per_5h === "number" ? quota.limit_per_5h : null;
+    var remVal = typeof quota.limit_rate_per_5h === "number" ? quota.limit_rate_per_5h : null;
+    var resetEpoch = quota.limit_reset_epoch;
+
+    var navBadge = document.getElementById("nav-quota-badge");
+    if (navBadge && navBadge.getAttribute("data-unlimited") !== "1" && limitVal !== null && remVal !== null) {
+      navBadge.setAttribute("data-limit-per-5h", String(limitVal));
+      navBadge.setAttribute("data-remaining", String(remVal));
+      if (resetEpoch) navBadge.setAttribute("data-reset-epoch", String(resetEpoch));
+      navBadge.textContent = remVal + " / " + limitVal + " queries left";
+      applyQuotaPillAppearance(navBadge, remVal);
+    }
+
+    var pageRem = document.getElementById("page-quota-remaining");
+    if (pageRem && remVal !== null) pageRem.textContent = String(remVal);
+
+    var pageLim = document.getElementById("page-quota-limit");
+    if (pageLim && limitVal !== null) pageLim.textContent = String(limitVal);
+
+    var pageReset = document.getElementById("page-quota-reset-time");
+    if (pageReset && resetEpoch) {
+      pageReset.setAttribute("data-local-epoch", String(resetEpoch));
+      hydrateLocalTimeElement(pageReset);
+    }
+  }
+
+  function showQuotaExceededBanner(errData) {
+    var data = errData || {};
+    var limitVal =
+      typeof data.limit_per_5h === "number"
+        ? data.limit_per_5h
+        : Number(
+            (document.getElementById("nav-quota-badge") &&
+              document.getElementById("nav-quota-badge").getAttribute("data-limit-per-5h")) ||
+              100
+          );
+    var resetEpoch =
+      data.limit_reset_epoch ||
+      (document.getElementById("nav-quota-badge") &&
+        document.getElementById("nav-quota-badge").getAttribute("data-reset-epoch"));
+
+    syncQuotaUi({
+      is_unlimited: false,
+      limit_per_5h: limitVal,
+      limit_rate_per_5h: 0,
+      limit_reset_epoch: resetEpoch
+    });
+
+    var banner = document.getElementById("quota-exceeded-banner");
+    if (!banner) return;
+
+    var bannerLimit = document.getElementById("quota-exceeded-limit");
+    if (bannerLimit && Number.isFinite(limitVal)) {
+      bannerLimit.textContent = String(limitVal);
+    }
+
+    var bannerReset = document.getElementById("quota-exceeded-reset-time");
+    if (bannerReset && resetEpoch) {
+      bannerReset.setAttribute("data-local-epoch", String(resetEpoch));
+      hydrateLocalTimeElement(bannerReset);
+    } else if (bannerReset && data["limit_reset_iso"]) {
+      bannerReset.textContent = String(data["limit_reset_iso"]);
+    }
+
+    banner.classList.remove("is-hidden");
+  }
+
+  function hideQuotaExceededBanner() {
+    var banner = document.getElementById("quota-exceeded-banner");
+    if (banner) banner.classList.add("is-hidden");
   }
 
   function createSpinner(isLight) {
@@ -534,7 +663,10 @@
 
       var opts = extra || {};
       var wrapper = document.createElement("div");
-      wrapper.className = "chat-msg " + (role === "user" ? "chat-msg-user" : "chat-msg-assistant");
+      wrapper.className =
+        "chat-msg " +
+        (role === "user" ? "chat-msg-user" : "chat-msg-assistant") +
+        (opts.extraClass ? " " + opts.extraClass : "");
 
       var body = document.createElement("div");
       body.className = "chat-msg-body";
@@ -616,9 +748,31 @@
         })
         .then(function (res) {
           if (!res.ok) {
+            if (res.status === 429 || (res.data && res.data.code === "quota_exceeded")) {
+              showQuotaExceededBanner(res.data);
+              var localReset =
+                (res.data && formatEpochToLocalTime(res.data.limit_reset_epoch)) ||
+                (res.data && res.data.limit_reset_iso) ||
+                "after the 5-hour window resets";
+              var capVal = res.data && typeof res.data.limit_per_5h === "number" ? res.data.limit_per_5h : 100;
+              appendMessage(
+                "assistant",
+                "Rate limit reached: Your free demonstration quota (" +
+                  capVal +
+                  " AI search & chat queries per 5 hours) has been used. Your quota will free up and refill at " +
+                  localReset +
+                  " (local system time). Exact code drill-downs in Explorer remain available while waiting.",
+                { extraClass: "chat-msg-quota-exceeded" }
+              );
+              return;
+            }
             var detail = (res.data && res.data.detail) || "Request failed (HTTP " + res.status + ")";
             appendMessage("assistant", "Error: " + detail, {});
             return;
+          }
+          hideQuotaExceededBanner();
+          if (res.data && res.data.quota) {
+            syncQuotaUi(res.data.quota);
           }
           var reply = res.data.reply || "";
           var meta = (res.data.provider || "") + "/" + (res.data.model || "");
@@ -1096,6 +1250,7 @@
     syncToggleUi();
   }
 
+  hydrateAllLocalTimestamps();
   initExploreSearch();
   initChatForm();
   initMcpSetup();

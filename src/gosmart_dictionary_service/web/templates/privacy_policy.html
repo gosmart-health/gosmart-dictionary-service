@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}Privacy Policy — {{ app_name }}{% endblock %}
+
+{% block content %}
+<article class="card legal-doc">
+  <header class="legal-header">
+    <h1>Privacy Policy</h1>
+    <p class="muted legal-updated">Last Updated: December 04, 2026</p>
+  </header>
+
+  <div class="alert alert-warn legal-callout" role="note">
+    <strong>Do Not Submit Protected Health Information (PHI)</strong>
+    <p>
+      This technical demonstration product does not store or process patient clinical records or PHI other than
+      basic user account login information. Please <strong>do not submit PHI or patient-identifiable data</strong>
+      in search queries, AI chat prompts, or API/MCP requests on <code>https://ds.gosmart.health</code>.
+    </p>
+  </div>
+
+  <section class="legal-section">
+    <h2>1. Information We Collect</h2>
+    <p>
+      We collect information necessary to provide and optimize our clinical integrations and digital health
+      services. This includes contact information, platform usage analytics, and credentials for clinical
+      integration platforms.
+    </p>
+    <p>
+      Specifically on <code>https://ds.gosmart.health</code>, we collect only the account information needed to
+      operate the portal and APIs (such as your email address, optional display name, hashed password, terms
+      acceptance timestamp, and scoped API key metadata/hashes), basic request and quota-usage logs, strictly
+      necessary functional cookies (<code>gosmart_ds_session</code> and <code>gosmart_ds_csrf</code>) for
+      authentication and CSRF protection, and local browser storage (<code>gosmart_ds_theme</code>) to remember
+      your light/dark display preference.
+    </p>
+  </section>
+
+  <section class="legal-section">
+    <h2>2. Use of Information</h2>
+    <p>
+      We use your information solely to deliver services, ensure system security, and communicate platform
+      updates. We do not sell or lease your personal information to third parties.
+    </p>
+    <p>
+      To operate this demonstration service, account verification emails are dispatched via our transactional
+      email provider (Brevo), and natural-language search or AI chat queries may be processed by configured AI
+      inference and embedding service providers solely to generate responses for your request.
+    </p>
+  </section>
+
+  <section class="legal-section">
+    <h2>3. Protected Health Information (PHI)</h2>
+    <p>
+      This Dictionary Service demonstration does not contain or process patient records or Protected Health
+      Information (PHI) other than basic user account login details. <strong>Do not submit PHI or any
+      patient-identifiable health information</strong> to <code>https://ds.gosmart.health</code>.
+    </p>
+    <p>
+      For any patient data processed through our separate contracted clinical integrations, we adhere strictly
+      to the Health Insurance Portability and Accountability Act (HIPAA) rules, utilizing end-to-end encryption
+      and logging protocols.
+    </p>
+  </section>
+
+  <section class="legal-section">
+    <h2>4. Security Safeguards</h2>
+    <p>
+      We implement administrative, physical, and technical safeguards to secure your data against unauthorized
+      access, disclosure, or modification.
+    </p>
+  </section>
+
+  <section class="legal-section">
+    <h2>5. Policy Updates</h2>
+    <p>
+      We may update this Privacy Policy from time to time. We will notify you of any material changes by
+      posting the new policy on this page.
+    </p>
+  </section>
+
+  <section class="legal-section">
+    <h2>6. Contact Us</h2>
+    <p>
+      If you have any questions about this Privacy Policy or wish to request account or data deletion, please
+      contact us at <a href="mailto:compliance@gosmart.health">compliance@gosmart.health</a>.
+    </p>
+  </section>
+</article>
+{% endblock %}

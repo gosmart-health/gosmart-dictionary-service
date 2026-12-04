@@ -10,6 +10,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _ROOT_ENV_FILE = PROJECT_ROOT / ".env"
 _TESTS_ENV_FILE = PROJECT_ROOT / "tests" / ".env"
 
+QUOTA_WINDOW_SECONDS: int = 5 * 3600
+
 
 def _resolve_env_files() -> tuple[Path, ...]:
     """Resolve .env files: project-root .env first, then tests/.env during pytest runs."""
@@ -25,6 +27,7 @@ def _resolve_env_files() -> tuple[Path, ...]:
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="GOSMART_DS_",
+        populate_by_name=True,
         env_file=_resolve_env_files(),
         env_file_encoding="utf-8",
         extra="ignore",
@@ -166,45 +169,58 @@ class Settings(BaseSettings):
 
     # Default LLM & Vector Embedding Bootstrap Configuration
     VECTOR_EMBED_PROVIDER: str = Field(
-        default="ollama",
-        description="Default vector embedding LLM provider (e.g. 'ollama', 'vertexai', 'googleai')",
+        default="googleai",
+        description="Default vector embedding LLM provider (e.g. 'googleai', 'vertexai', 'ollama')",
     )
     VECTOR_EMBED_SERVER_URL: str = Field(
         default="http://localhost:11434",
-        description="Default vector embedding server base URL (for Ollama or custom endpoints)",
+        description="Default vector embedding server base URL (used when provider is Ollama or custom)",
     )
     VECTOR_EMBED_MODEL: str = Field(
-        default="embeddinggemma-2:270m",
-        description="Default vector embedding model name (e.g. 'embeddinggemma-2:270m', 'gemini-embedding-001')",
+        default="gemini-embedding-2",
+        description="Default vector embedding model name (e.g. 'gemini-embedding-2', 'embeddinggemma-2:270m')",
     )
     VECTOR_EMBED_DIMENSIONS: int = Field(
         default=768,
         gt=0,
-        description="Default output vector dimensionality (default: 768)",
+        description="Default output vector dimensionality (default: 768; gemini-embedding-2 supports 128-3072)",
     )
     VECTOR_EMBED_TAG: str = Field(
         default="embedding-v1",
         description="Default LLM_Config tag used for vector embedding computation",
     )
     INFERENCE_PROVIDER: str = Field(
-        default="ollama",
-        description="Default inference LLM provider (e.g. 'ollama', 'vertexai', 'googleai')",
+        default="googleai",
+        description="Default inference LLM provider (e.g. 'googleai', 'vertexai', 'ollama')",
     )
     INFERENCE_SERVER_URL: str = Field(
         default="http://localhost:11434",
-        description="Default inference LLM server base URL",
+        description="Default inference LLM server base URL (used when provider is Ollama or custom)",
     )
     INFERENCE_MODEL: str = Field(
-        default="gemma4:e2b",
-        description="Default inference LLM model name (e.g. 'gemma4:e2b', 'gemini-2.5-flash')",
+        default="gemini-3.1-flash-lite",
+        description="Default inference LLM model name (e.g. 'gemini-3.1-flash-lite', 'gemma4:e2b')",
     )
     INFERENCE_TAG: str = Field(
         default="inference-v1",
         description="Default LLM_Config tag used for inference and disambiguation flows",
     )
+    GOOGLE_AI_API_KEY: Optional[SecretStr] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "GOSMART_DS_GOOGLE_AI_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GENAI_API_KEY",
+        ),
+        description="Optional Google AI Studio / Gemini API key (referenced via '${GOSMART_DS_GOOGLE_AI_API_KEY}')",
+    )
     VERTEX_AI_API_KEY: Optional[SecretStr] = Field(
         default=None,
-        description="Optional Google Cloud / Vertex AI API key (referenced via '${GOSMART_DS_VERTEX_AI_API_KEY}')",
+        description=(
+            "Optional Google Cloud / Vertex AI API key (referenced via '${GOSMART_DS_VERTEX_AI_API_KEY}'; "
+            "also used as Google AI fallback when GOOGLE_AI_API_KEY is unset)"
+        ),
     )
     VERTEX_AI_LOCATION: str = Field(
         default="us-central1",
@@ -244,7 +260,12 @@ class Settings(BaseSettings):
         ),
     )
 
-    # Authentication & JWT Security Settings
+    # Authentication, JWT Security & Search Rate-Limit Quota Settings
+    LIMIT_PER_5H: int = Field(
+        default=100,
+        ge=0,
+        description="Default 5-hour LLM search/chat query quota for free-tier (PUBLIC) users (default: 100)",
+    )
     JWT_SECRET_KEY: SecretStr = Field(
         default=SecretStr("gosmart-ds-dev-jwt-secret-key-change-in-production-min32chars"),
         description="Secret key for signing and verifying JWT tokens",
