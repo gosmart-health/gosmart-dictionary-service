@@ -955,3 +955,66 @@ def test_legal_pages_footer_links_and_signup_terms_reference(
     assert css.status_code == 200
     assert ".legal-doc" in css.text
     assert ".footer-links" in css.text
+
+
+def test_chat_uses_wide_container_while_topbar_footer_and_other_pages_stay_standard(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_services(monkeypatch, dev_mode=True)
+
+    # Authenticate a modular test user so /chat and /explore render HTML
+    reg_csrf = _extract_csrf(client.get("/register").text)
+    reg_ok = client.post(
+        "/register",
+        data={
+            "email": "chat-wide-layout@example.org",
+            "display_name": "Chat Wide Layout",
+            "password": "StrongPassword123!",
+            "password_confirm": "StrongPassword123!",
+            "terms_accepted": "on",
+            "csrf_token": reg_csrf,
+        },
+    )
+    verify_match = re.search(r"/verify-email\?token=([A-Za-z0-9_\-]+)", reg_ok.text)
+    assert verify_match is not None
+    client.get(verify_match.group(0))
+
+    # Unauthenticated /login keeps container-narrow
+    login_page = client.get("/login")
+    assert login_page.status_code == 200
+    assert '<main class="container container-narrow">' in login_page.text
+    assert "container-wide" not in login_page.text
+
+    login_csrf = _extract_csrf(login_page.text)
+    client.post(
+        "/login",
+        data={
+            "email": "chat-wide-layout@example.org",
+            "password": "StrongPassword123!",
+            "next_url": "/chat",
+            "csrf_token": login_csrf,
+        },
+        follow_redirects=False,
+    )
+
+    # 1. /chat uses the wide container class
+    chat_page = client.get("/chat")
+    assert chat_page.status_code == 200
+    assert '<main class="container container-wide">' in chat_page.text
+
+    # 2. /explore and /keys keep the standard container
+    explore_page = client.get("/explore")
+    assert explore_page.status_code == 200
+    assert "container-wide" not in explore_page.text
+
+    keys_page = client.get("/keys")
+    assert keys_page.status_code == 200
+    assert "container-wide" not in keys_page.text
+
+    # 3. Stylesheet caps .container-wide at 1680px while .topbar-inner & .footer-inner remain at 1040px
+    css = client.get("/static/style.css")
+    assert css.status_code == 200
+    assert re.search(r"\.container-wide\s*\{[^}]*max-width:\s*1680px;", css.text) is not None
+    assert re.search(r"\.topbar-inner\s*\{[^}]*max-width:\s*1040px;", css.text) is not None
+    assert re.search(r"\.footer-inner\s*\{[^}]*max-width:\s*1040px;", css.text) is not None
