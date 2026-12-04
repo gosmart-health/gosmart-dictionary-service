@@ -1,58 +1,51 @@
-# Implementation Plan: Widen AI Chat Layout (`chat.html`) to Expand Across the Viewport
+# Implementation Plan: Use `parent` and `child` Labels in the Ontology Hierarchy List (`/explore`)
 
-## Problem & Root Cause Analysis
+## Problem & Analysis
 
-On desktop viewports, [`chat.html`](./src/gosmart_dictionary_service/web/templates/chat.html) leaves large unused horizontal margins and forces horizontal scrolling inside the grounded results table panel (`.citation-table`), resulting in a worse experience than [`explore.html`](./src/gosmart_dictionary_service/web/templates/explore.html).
+In [`explore.html`](./src/gosmart_dictionary_service/web/templates/explore.html) (`L275-L278`), each row in the **Ontology Hierarchy** table renders the relationship predicate (`Is a`) with `row.direction` underneath:
 
-Inspecting [`base.html`](./src/gosmart_dictionary_service/web/templates/base.html) and [`style.css`](./src/gosmart_dictionary_service/web/static/style.css) reveals two compounding causes:
+```html
+<span class="mono" style="font-weight:600;">{{ row.predicate }}</span>
+<div class="muted" style="font-size:0.75rem;">{{ row.direction }}</div>
+```
 
-1. **Fixed `max-width: 1040px` on the shared layout container**:
-   - `.container` (`style.css:211-217`) is capped at a fixed `max-width: 1040px`.
-   - `chat.html` does not override `{% block container_class %}` from `base.html`, so on standard desktop/laptop viewports (1440px–2560px) large empty margins remain on both sides.
-2. **Extra nested horizontal padding/borders inside `chat.html` (~100px narrower than `explore.html`)**:
-   - In `explore.html`, `<div class="table-wrap"><table class="citation-table">` sits directly inside `<section class="card">`, leaving **~950px** of usable table width (`1040 - 40 (.container) - 48 (.card) - 2 (border)`).
-   - In `chat.html`, the same 6-column `.citation-table` (with 3 action buttons: `Drill Down`, `Ask in Chat`, `Copy Macro`, monospace identifiers, and inline related chips) is nested inside **four padded/bordered containers**:
-     - `.container` (`-40px`) → `.card` (`-50px`) → `.chat-log` (`-34px`, plus ~`15px` vertical scrollbar) → `.chat-msg-assistant` (`-34px`) → `.citation-drawer` (`-2px`).
-   - Usable table width in `chat.html` drops to **~850px**, forcing `.table-wrap { overflow-x: auto; }` to show an internal horizontal scrollbar.
+Previously, [`_format_related_row`](./src/gosmart_dictionary_service/web/router.py#L452-L512) set `"direction": rel.direction.value`, which displayed `"forward"` and `"reverse"` from the graph traversal enum [`RelationDirection`](./src/gosmart_dictionary_service/model/search.py).
+
+- In Neo4j, every `:IS_A` edge is strictly stored as `(child)-[:IS_A {relationship_id: "Is a"}]->(parent)` (`Subsumes` is deduplicated during ingestion in [`constants.py`](./src/gosmart_dictionary_service/model/clinical/constants.py#L51)).
+- [`_map_rel_type_to_reason`](./src/gosmart_dictionary_service/service/search_service.py#L859-L868) maps `:IS_A` edges unambiguously:
+  - `RelationDirection.FORWARD` `(seed)-[:IS_A]->(dst)` → `MatchSource.IS_A_PARENT` (**parent** / supertype)
+  - `RelationDirection.REVERSE` `(src)-[:IS_A]->(seed)` → `MatchSource.IS_A_CHILD` (**child** / subtype)
+- Showing `"forward"` / `"reverse"` beneath `"Is a"` forces users to mentally decode Neo4j edge orientation, whereas `"parent"` / `"child"` immediately conveys taxonomic hierarchy.
 
 ---
 
 ## Confirmed Design Decisions
 
-1. **Maximum Width Cap**: Cap `.container-wide` at `max-width: 1680px` (reusing `.container`'s `width: 100%; padding: 0 1.25rem;`). Expands to ~97% of 1280px–1728px viewports (giving ~1215px–1500px of usable table width — eliminating horizontal table scrolling on desktop) while preventing overly long prose lines on ultrawide displays.
-2. **Topbar & Footer**: Keep `.topbar-inner` and `.footer-inner` **as-is** at `max-width: 1040px` (no changes to `base.html`), so navigation remains stationary across pages while the `/chat` workspace expands below.
-3. **Page Scope**: Apply `.container-wide` to **`chat.html` only**, preserving `explore.html` and all other portal pages unchanged.
-4. **Chat Ergonomics**: Update `.chat-log` `max-height` to `clamp(420px, 65vh, 820px)`, bound `.chat-msg-user` to `max-width: min(75%, 72ch)` on wide viewports, keep `.chat-msg-assistant` at full `100%` width, and retain `.table-wrap { overflow-x: auto; }` with tighter compact-screen padding on `@media (max-width: 768px)`.
+1. **Row Direction Label Casing**: Lowercase `"parent"` and `"child"` to match the muted lowercase styling of `"forward"` / `"reverse"` / `"both"` used in the other Explorer tables.
+2. **Ontology Hierarchy Section Heading & Subtitle (`web/router.py`)**: Update to `"Ontology Hierarchy (IS_A Parents & Children)"` / `"Direct parent (supertype) and child (subtype) concepts in the terminology graph."` for consistency with the row labels.
+3. **API & Non-Hierarchical Table Scope (No Breaking Changes)**: Apply `"parent"` / `"child"` **only** to Ontology Hierarchy rows (`MatchSource.IS_A_PARENT` / `MatchSource.IS_A_CHILD`) in the web portal presentation layer (`web/router.py`). Keep `RelationDirection` (`forward` / `reverse` / `both`) unchanged in `model/search.py`, REST API (`/api/v1/search/related`), MCP tools, and non-hierarchical Explorer tables (Crosswalks, Defining Attributes, DICOM Links).
 
 ---
 
 ## Proposed Changes
 
-### 1. AI Chat Template ([`src/gosmart_dictionary_service/web/templates/chat.html`](./src/gosmart_dictionary_service/web/templates/chat.html))
+### 1. Web Router ([`src/gosmart_dictionary_service/web/router.py`](./src/gosmart_dictionary_service/web/router.py))
 
-- Set `{% block container_class %}container-wide{% endblock %}` (using the existing hook on `<main class="container {% block container_class %}{% endblock %}">` in `base.html`).
-- No changes to `base.html`, the chat form, citation drawer markup, or `portal.js`.
+- Add helper `_format_relation_direction_label(rel: RelatedConceptHit) -> str` (used in `_format_related_row`):
+  - `MatchSource.IS_A_PARENT` → `"parent"`
+  - `MatchSource.IS_A_CHILD` → `"child"`
+  - All other `MatchSource` values → `rel.direction.value` (unchanged: `"forward"`, `"reverse"`, `"both"`).
+- In `_group_neighborhood_tables`, update the Ontology Hierarchy group title and subtitle to `"Ontology Hierarchy (IS_A Parents & Children)"` and `"Direct parent (supertype) and child (subtype) concepts in the terminology graph."`.
 
-### 2. Stylesheet ([`src/gosmart_dictionary_service/web/static/style.css`](./src/gosmart_dictionary_service/web/static/style.css))
+### 2. Unit Tests ([`tests/unit/test_web_portal.py`](./tests/unit/test_web_portal.py))
 
-- Add `.container-wide { max-width: 1680px; }` right alongside `.container` and `.container-narrow`.
-- Keep `.topbar-inner` and `.footer-inner` unchanged at `max-width: 1040px`.
-- Polish wide-screen chat ergonomics:
-  - Keep `.chat-msg-assistant` at `align-self: stretch; max-width: 100%;` so assistant text (including any markdown/ASCII tables) and `.citation-drawer` tables span the full widened card.
-  - Bound `.chat-msg-user` with `max-width: min(75%, 72ch);` so short user prompt bubbles remain well-proportioned on wide monitors instead of stretching across the viewport.
-  - Update `.chat-log` `max-height` from `620px` to `clamp(420px, 65vh, 820px)`.
-  - Keep `.table-wrap { overflow-x: auto; }` as a responsive fallback for narrow/mobile viewports, and add a small `@media (max-width: 768px)` rule reducing nested horizontal padding in `.container-wide`, `.card`, `.chat-log`, and `.chat-msg` on compact screens.
+- Add a modular unit test covering `/explore` Ontology Hierarchy rendering with both `MatchSource.IS_A_PARENT` (`RelationDirection.FORWARD`) and `MatchSource.IS_A_CHILD` (`RelationDirection.REVERSE`) relationships alongside a non-hierarchical crosswalk (`MatchSource.MAPS_TO`):
+  - Verify the Ontology Hierarchy table renders `"Ontology Hierarchy (IS_A Parents & Children)"`, displays `"parent"` for `IS_A_PARENT` and `"child"` for `IS_A_CHILD`, and does **not** display `"forward"` or `"reverse"` in hierarchy rows.
+  - Verify non-hierarchical tables (e.g., Crosswalks `MAPS_TO`) continue to display `rel.direction.value` (`"forward"` / `"reverse"`).
 
-### 3. Unit Tests ([`tests/unit/test_web_portal.py`](./tests/unit/test_web_portal.py))
+### 3. Documentation Check (`AGENTS.md` §1)
 
-- Add a modular unit test verifying:
-  - `GET /chat` renders `<main class="container container-wide">` (using `container-wide`).
-  - `GET /explore` (standard `container`) and `GET /login` (`container-narrow`) do **not** include `container-wide`.
-  - `GET /static/style.css` defines `.container-wide` with `max-width: 1680px` while `.topbar-inner` and `.footer-inner` remain at `max-width: 1040px`.
-
-### 4. Documentation Check (`AGENTS.md` §1)
-
-- No CLI options, environment variables, configuration settings, or MCP capabilities change; no `README.md` or `./docs` usage updates are required.
+- No CLI options, environment variables, configuration settings, REST API parameters, or MCP schemas change; no `README.md` or `./docs` updates are required.
 
 ---
 
@@ -73,8 +66,3 @@ Inspecting [`base.html`](./src/gosmart_dictionary_service/web/templates/base.htm
    ```
 4. **IDE Code Analysis**:
    - Run PyCharm `lint_files` (`min_severity=strong_warning`) on all modified source files.
-5. **Manual Visual Check** (recommended on local server):
-   - Open `/chat` at 1280px, 1440px, 1920px, and mobile (~390px) widths, run a query returning a 6-column grounded table, and confirm:
-     - No horizontal scrolling inside `.citation-table-wrap` on desktop viewports.
-     - Top bar and footer stay centered at `1040px` consistently with other pages.
-     - `/explore`, `/keys`, `/login`, and `/` layouts remain unaffected.
