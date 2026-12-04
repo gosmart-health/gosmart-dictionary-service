@@ -74,10 +74,19 @@ class _FakeEmbeddingService:
         self._vectors_by_substring = vectors_by_substring or {}
         self._fail = fail
         self.calls: List[List[str]] = []
+        self.task_types: List[str] = []
 
-    async def compute_vectors(self, texts: Sequence[str], config: LLM_Config) -> List[List[float]]:
-        del config
+    async def compute_vectors(
+        self,
+        texts: Sequence[str],
+        config: LLM_Config,
+        *,
+        task_type: str = "RETRIEVAL_DOCUMENT",
+        titles: Optional[Sequence[Optional[str]]] = None,
+    ) -> List[List[float]]:
+        del config, titles
         self.calls.append(list(texts))
+        self.task_types.append(task_type)
         if self._fail:
             raise RuntimeError("Ollama connection refused")
         out: List[List[float]] = []
@@ -220,6 +229,7 @@ def test_search_clinical_parent_convergence_and_embedding_rerank() -> None:
     compact_wire = resp.to_wire(ResponseFormat.COMPACT)
     assert compact_wire["hits"][0]["macro"] == "http://snomed.info/sct|233604007|Pneumonia"
     assert "nlu" not in compact_wire
+    assert fake_emb.task_types == ["RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT"]
 
 
 def test_search_graceful_fallback_when_embedding_provider_offline() -> None:
@@ -471,6 +481,8 @@ def test_exact_code_triggers_reverse_lookup_llm_expansion_and_discounted_hybrid_
         "thoracic computed tomography screening",
         "chest CT slice thickness",
     ]
+    assert fake_emb.task_types[0] == "RETRIEVAL_QUERY"
+    assert all(t == "RETRIEVAL_DOCUMENT" for t in fake_emb.task_types[1:])
 
 
 def test_unknown_code_and_unloaded_schema_guardrails_in_search_service() -> None:
@@ -817,6 +829,7 @@ def test_search_dicom_hybrid_lucene_in_memory_rerank_llm_expansion_and_fallback(
     assert len(fake_emb.calls) == 2
     assert len(fake_emb.calls[0]) == 2
     assert len(fake_emb.calls[1]) == 2
+    assert fake_emb.task_types == ["RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT"]
 
     # Graceful fallback when embedding service fails
     failing_svc = SearchService(

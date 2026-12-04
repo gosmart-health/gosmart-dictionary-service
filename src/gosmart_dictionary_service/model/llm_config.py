@@ -14,6 +14,7 @@ from gosmart_dictionary_service.model.auditable import AuditableNode, AuditableR
 
 DEFAULT_EMBEDDING_CONFIG_TAG = "embedding-v1"
 DEFAULT_INFERENCE_CONFIG_TAG = "inference-v1"
+GOOGLE_AI_API_KEY_ENV_REF = "${GOSMART_DS_GOOGLE_AI_API_KEY}"
 VERTEX_AI_API_KEY_ENV_REF = "${GOSMART_DS_VERTEX_AI_API_KEY}"
 _CLOUD_GEMINI_PROVIDERS = frozenset({"vertexai", "googleai", "gemini"})
 
@@ -45,11 +46,13 @@ class LLM_Config(AuditableNode):
     )
     provider: str = Field(
         ...,
-        description="LLM provider name normalized lowercase (e.g. 'ollama', 'vertexai', 'googleai')",
+        description="LLM provider name normalized lowercase (e.g. 'googleai', 'vertexai', 'ollama')",
     )
     model: str = Field(
         ...,
-        description="Canonical model name (e.g. 'embeddinggemma-2:270m', 'gemma4:e2b', 'gemini-embedding-001')",
+        description=(
+            "Canonical model name (e.g. 'gemini-embedding-2', 'gemini-3.1-flash-lite', 'embeddinggemma-2:270m')"
+        ),
     )
     url: str = Field(default="", description="Optional API base URL (e.g. 'http://m5.local.:11434')")
     dimensions: Optional[int] = Field(
@@ -207,6 +210,54 @@ class LLM_Config(AuditableNode):
         )
 
 
+def _secret_is_set(secret: Any) -> bool:
+    if secret is None:
+        return False
+    val = secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret)
+    return bool(val.strip())
+
+
+def _select_cloud_api_key_ref(provider: str, cfg: Settings) -> str:
+    """Pick the stored ``${ENV_VAR}`` placeholder for a cloud Gemini / Vertex AI provider."""
+    norm = provider.strip().lower()
+    if norm in {"googleai", "gemini"}:
+        if _secret_is_set(cfg.GOOGLE_AI_API_KEY):
+            return GOOGLE_AI_API_KEY_ENV_REF
+        if _secret_is_set(cfg.VERTEX_AI_API_KEY):
+            return VERTEX_AI_API_KEY_ENV_REF
+        return ""
+    if norm == "vertexai":
+        if _secret_is_set(cfg.VERTEX_AI_API_KEY):
+            return VERTEX_AI_API_KEY_ENV_REF
+        if _secret_is_set(cfg.GOOGLE_AI_API_KEY):
+            return GOOGLE_AI_API_KEY_ENV_REF
+        return ""
+    return ""
+
+
+def resolve_provider_api_key(config: LLM_Config, settings: Optional[Settings] = None) -> str:
+    """Resolve runtime API credentials from ``config.api_key`` with ``Settings`` fallback."""
+    resolved = config.resolve_api_key()
+    if resolved:
+        return resolved
+
+    cfg = settings or get_settings()
+    provider = config.provider.strip().lower()
+    if provider in {"googleai", "gemini"}:
+        candidates = (cfg.GOOGLE_AI_API_KEY, cfg.VERTEX_AI_API_KEY)
+    elif provider == "vertexai":
+        candidates = (cfg.VERTEX_AI_API_KEY, cfg.GOOGLE_AI_API_KEY)
+    else:
+        return ""
+
+    for secret in candidates:
+        if secret is not None:
+            raw = secret.get_secret_value().strip()
+            if raw:
+                return raw
+    return ""
+
+
 def build_default_embedding_llm_config(
     group_id: str,
     *,
@@ -218,7 +269,7 @@ def build_default_embedding_llm_config(
     cfg = settings or get_settings()
     provider = cfg.VECTOR_EMBED_PROVIDER.strip().lower()
     tag = cfg.VECTOR_EMBED_TAG.strip() or DEFAULT_EMBEDDING_CONFIG_TAG
-    api_key = VERTEX_AI_API_KEY_ENV_REF if provider in _CLOUD_GEMINI_PROVIDERS and cfg.VERTEX_AI_API_KEY else ""
+    api_key = _select_cloud_api_key_ref(provider, cfg) if provider in _CLOUD_GEMINI_PROVIDERS else ""
     url = "" if provider in _CLOUD_GEMINI_PROVIDERS else cfg.VECTOR_EMBED_SERVER_URL
     return LLM_Config(
         id=LLM_Config.compute_group_scoped_id(tag=tag, group_id=group_id, test_id=test_id),
@@ -247,7 +298,7 @@ def build_default_inference_llm_config(
     cfg = settings or get_settings()
     provider = cfg.INFERENCE_PROVIDER.strip().lower()
     tag = cfg.INFERENCE_TAG.strip() or DEFAULT_INFERENCE_CONFIG_TAG
-    api_key = VERTEX_AI_API_KEY_ENV_REF if provider in _CLOUD_GEMINI_PROVIDERS and cfg.VERTEX_AI_API_KEY else ""
+    api_key = _select_cloud_api_key_ref(provider, cfg) if provider in _CLOUD_GEMINI_PROVIDERS else ""
     url = "" if provider in _CLOUD_GEMINI_PROVIDERS else cfg.INFERENCE_SERVER_URL
     return LLM_Config(
         id=LLM_Config.compute_group_scoped_id(tag=tag, group_id=group_id, test_id=test_id),
@@ -277,7 +328,7 @@ class LLMConfigCreateRequest(BaseModel):
         ...,
         description="Purpose tag unique within an associated Group (e.g. 'embedding-v1', 'inference-v1')",
     )
-    provider: str = Field(..., description="LLM provider ('ollama', 'vertexai', 'googleai', etc.)")
+    provider: str = Field(..., description="LLM provider ('googleai', 'vertexai', 'ollama', etc.)")
     model: str = Field(..., description="Canonical model name")
     url: str = Field(default="", description="Optional API base URL")
     dimensions: Optional[int] = Field(default=None, description="Native or requested output dimensionality")
@@ -402,9 +453,11 @@ class LLMConfigResponse(BaseModel):
 __all__ = [
     "DEFAULT_EMBEDDING_CONFIG_TAG",
     "DEFAULT_INFERENCE_CONFIG_TAG",
+    "GOOGLE_AI_API_KEY_ENV_REF",
     "VERTEX_AI_API_KEY_ENV_REF",
     "LLM_Config",
     "HasLlmConfigRelation",
+    "resolve_provider_api_key",
     "build_default_embedding_llm_config",
     "build_default_inference_llm_config",
     "LLMConfigCreateRequest",

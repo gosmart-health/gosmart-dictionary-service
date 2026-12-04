@@ -14,14 +14,38 @@ from genkit_ollama import Ollama
 from gosmart_dictionary_service.core.config import Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
-from gosmart_dictionary_service.model.embedding import normalize_and_truncate_vector
-from gosmart_dictionary_service.model.llm_config import DEFAULT_EMBEDDING_CONFIG_TAG, LLM_Config
+from gosmart_dictionary_service.model.embedding import EmbeddingTaskType, normalize_and_truncate_vector
+from gosmart_dictionary_service.model.llm_config import (
+    DEFAULT_EMBEDDING_CONFIG_TAG,
+    LLM_Config,
+    resolve_provider_api_key,
+)
 from gosmart_dictionary_service.service.llm_config_service import DEFAULT_LLM_GROUP_NAME, LLMConfigService
 from gosmart_dictionary_service.service.system_service import normalize_test_id, resolve_root_group_code
 
 logger = get_logger("gosmart_ds.embedding")
 
 EmbedVectorsFn = Callable[[Sequence[str], LLM_Config], Sequence[Sequence[float]]]
+_CLOUD_EMBED_PROVIDERS = frozenset({"googleai", "gemini", "vertexai"})
+
+
+def _format_ollama_texts(
+    texts: Sequence[str],
+    *,
+    task_type: EmbeddingTaskType,
+    titles: Optional[Sequence[Optional[str]]],
+) -> List[str]:
+    """Apply Ollama embedding prompt prefixes matching query vs. document retrieval semantics."""
+    if task_type == "RETRIEVAL_QUERY":
+        return [f"task: search result | query: {t}" for t in texts]
+    if task_type == "RETRIEVAL_DOCUMENT":
+        formatted: List[str] = []
+        for idx, text in enumerate(texts):
+            raw_title = titles[idx] if titles is not None else None
+            doc_title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else "none"
+            formatted.append(f"title: {doc_title} | text: {text}")
+        return formatted
+    return list(texts)
 
 
 class EmbeddingService:
@@ -45,7 +69,7 @@ class EmbeddingService:
     def _get_or_create_genkit_client(self, config: LLM_Config) -> Tuple[Genkit, Any]:
         """Build or reuse a Genkit client + embedder reference for the given ``LLM_Config``."""
         provider = config.provider.strip().lower()
-        resolved_key = config.resolve_api_key()
+        resolved_key = resolve_provider_api_key(config, self.settings)
         project_id = config.project_id or self.settings.VERTEX_AI_PROJECT_ID
         location = config.location or self.settings.VERTEX_AI_LOCATION
         fingerprint = config.client_fingerprint(resolved_api_key=resolved_key, fallback_project_id=project_id)
@@ -90,21 +114,100 @@ class EmbeddingService:
 
         return ai, embedder_ref
 
+    async def _embed_with_genkit(
+        self,
+        texts: Sequence[str],
+        config: LLM_Config,
+        *,
+        task_type: EmbeddingTaskType,
+        titles: Optional[Sequence[Optional[str]]],
+    ) -> Sequence[Sequence[float]]:
+        ai, embedder_ref = self._get_or_create_genkit_client(config)
+        provider = config.provider.strip().lower()
+
+        if provider == "ollama":
+            formatted_texts = _format_ollama_texts(texts, task_type=task_type, titles=titles)
+            embeddings = await ai.embed_many(embedder=embedder_ref, content=formatted_texts)
+            return [emb.embedding for emb in embeddings]
+
+        if provider in _CLOUD_EMBED_PROVIDERS:
+            output_dim = config.dimensions_truncated or config.dimensions
+            grouped_indices: Dict[Optional[str], List[int]] = {}
+            for idx in range(len(texts)):
+                raw_title = titles[idx] if (titles is not None and task_type == "RETRIEVAL_DOCUMENT") else None
+                title_val = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+                grouped_indices.setdefault(title_val, []).append(idx)
+
+            if len(grouped_indices) == 1:
+                only_title = next(iter(grouped_indices.keys()))
+                embed_cfg = EmbeddingConfig(
+                    task_type=task_type,
+                    output_dimensionality=output_dim,
+                    title=only_title,
+                )
+                embeddings = await ai.embed_many(
+                    embedder=embedder_ref,
+                    content=list(texts),
+                    config=embed_cfg,
+                )
+                return [emb.embedding for emb in embeddings]
+
+            # Batch by distinct document title while preserving input order
+            async def _run_group(
+                group_title: Optional[str],
+                idxs: List[int],
+            ) -> Tuple[List[int], List[Sequence[float]]]:
+                group_texts = [texts[i] for i in idxs]
+                group_cfg = EmbeddingConfig(
+                    task_type=task_type,
+                    output_dimensionality=output_dim,
+                    title=group_title,
+                )
+                group_embs = await ai.embed_many(
+                    embedder=embedder_ref,
+                    content=group_texts,
+                    config=group_cfg,
+                )
+                return idxs, [emb.embedding for emb in group_embs]
+
+            results = await asyncio.gather(*(_run_group(t, idxs) for t, idxs in grouped_indices.items()))
+            ordered: List[Optional[Sequence[float]]] = [None] * len(texts)
+            for idxs, vecs in results:
+                if len(vecs) != len(idxs):
+                    raise RuntimeError(
+                        f"Embedding provider '{config.provider}/{config.model}' returned {len(vecs)} vectors "
+                        f"for {len(idxs)} input texts."
+                    )
+                for pos, vec in zip(idxs, vecs):
+                    ordered[pos] = vec
+            return [v for v in ordered if v is not None]
+
+        raise ValueError(f"Unsupported embedding provider '{provider}'.")
+
     async def compute_vectors(
         self,
         texts: Sequence[str],
         config: LLM_Config,
+        *,
+        task_type: EmbeddingTaskType = "RETRIEVAL_DOCUMENT",
+        titles: Optional[Sequence[Optional[str]]] = None,
     ) -> List[List[float]]:
         """Compute L2-normalized vectors for a batch of texts asynchronously."""
         if not texts:
             return []
 
+        if titles is not None and len(titles) != len(texts):
+            raise ValueError(f"titles length ({len(titles)}) must match texts length ({len(texts)}).")
+
         if self._embed_fn is not None:
             raw_vectors = list(self._embed_fn(texts, config))
         else:
-            ai, embedder_ref = self._get_or_create_genkit_client(config)
-            embeddings = await ai.embed_many(embedder=embedder_ref, content=list(texts))
-            raw_vectors = [emb.embedding for emb in embeddings]
+            raw_vectors = await self._embed_with_genkit(
+                texts,
+                config,
+                task_type=task_type,
+                titles=titles,
+            )
 
         if len(raw_vectors) != len(texts):
             raise RuntimeError(
@@ -126,10 +229,15 @@ class EmbeddingService:
         self,
         texts: Sequence[str],
         config: LLM_Config,
+        *,
+        task_type: EmbeddingTaskType = "RETRIEVAL_DOCUMENT",
+        titles: Optional[Sequence[Optional[str]]] = None,
     ) -> List[List[float]]:
         """Compute L2-normalized vectors synchronously (safe for worker threads)."""
         if not texts:
             return []
+        if titles is not None and len(titles) != len(texts):
+            raise ValueError(f"titles length ({len(titles)}) must match texts length ({len(texts)}).")
         if self._embed_fn is not None:
             raw_vectors = list(self._embed_fn(texts, config))
             if len(raw_vectors) != len(texts):
@@ -146,7 +254,36 @@ class EmbeddingService:
                 )
                 for vec in raw_vectors
             ]
-        return asyncio.run(self.compute_vectors(texts, config))
+        return asyncio.run(self.compute_vectors(texts, config, task_type=task_type, titles=titles))
+
+    async def embed_document(
+        self,
+        text: str,
+        config: LLM_Config,
+        *,
+        title: Optional[str] = None,
+    ) -> List[float]:
+        """Compute a single L2-normalized document embedding with ``RETRIEVAL_DOCUMENT`` semantics."""
+        vectors = await self.compute_vectors(
+            [text],
+            config,
+            task_type="RETRIEVAL_DOCUMENT",
+            titles=[title] if title is not None else None,
+        )
+        return vectors[0]
+
+    async def embed_query(
+        self,
+        query: str,
+        config: LLM_Config,
+    ) -> List[float]:
+        """Compute a single L2-normalized query embedding with ``RETRIEVAL_QUERY`` semantics."""
+        vectors = await self.compute_vectors(
+            [query],
+            config,
+            task_type="RETRIEVAL_QUERY",
+        )
+        return vectors[0]
 
     def resolve_embedding_config_sync(
         self,

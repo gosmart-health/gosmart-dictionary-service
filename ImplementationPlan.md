@@ -1,160 +1,129 @@
-# Implementation Plan: Discontinue Persisted Embedding Indexes & Consolidate DICOM Hybrid Lucene + Runtime Rerank Search
+# Implementation Plan: Switch Embeddings & LLM Inference to Google AI Studio (`gemini-embedding-2` & `gemini-3.1-flash-lite`)
 
 ## Goal
 
-Discontinue persisted Neo4j vector embeddings (`(:Embedding)-[:EMBEDS]->(n)` and `embedding_vector_idx`) across schema, ingestion pipelines, actors, and CLI tooling, and migrate DICOM search to the same unified **retrieve-and-rerank** architecture used for clinical `:Concept` search (LLM Query Expansion via `ClinicalNLUService` → Neo4j Lucene BM25 lexical retrieval → local in-memory runtime vector embedding cosine reranking via `EmbeddingService.compute_vectors`).
+Migrate GoSmart Dictionary Service's default runtime vector embeddings and LLM inference from local Ollama (`embeddinggemma-2:270m`, `gemma4:e2b`) to **Google AI Studio (`googleai`)** via Genkit:
 
-Reference design note: [`docs/articles/why_abondoned_embedding.md`](./docs/articles/why_abondoned_embedding.md)
+1. **Runtime Vector Embeddings (`embedding-v1`)**: Use `googleai/gemini-embedding-2` with `output_dimensionality=768` and task-type-aware embedding (`RETRIEVAL_QUERY` for search queries vs. `RETRIEVAL_DOCUMENT` + optional `title` for dictionary candidate documents).
+2. **Global LLM Inference (`inference-v1`)**: Use `googleai/gemini-3.1-flash-lite` for both NLU alternate phrase synthesis (`ClinicalNLUService`) and grounded Dictionary AI Chat (`DictionaryChatService`).
 
 ---
 
 ## Confirmed Design Decisions
 
-1. **Full Removal of Persisted `:Embedding` Infrastructure:**
-   - Remove `embedding_schema.cypher`, `:Embedding` / `:EMBEDS` graph models, `EmbeddingActor`, Neo4j `:Embedding` persistence methods on `EmbeddingService`, and all `--compute-embeddings` / embedding-persistence options across both `ingest-dicom` and `ingest-clinical-terms`.
-   - Retain **runtime in-memory vector computation** (`EmbeddingService.compute_vectors`, `EmbeddingService.compute_vectors_sync`, Genkit provider caching for `ollama` / `googleai` / `vertexai`, and `normalize_and_truncate_vector`) exclusively for query-time candidate reranking.
-2. **Expanded DICOM Lucene Full-Text Coverage (`dicom_structure_fulltext_idx`):**
-   - Expand `dicom_structure_fulltext_idx` in [`dicom_schema.cypher`](./src/gosmart_dictionary_service/db/dicom_schema.cypher) to include `:DicomConfidentialityProfile` (which previously matched only via `embedding_vector_idx`) as well as key structural identifier/context fields (`ciod_id`, `module_id`, `macro_id`, `sop_class_uid`, `ciod_name`, `modality`, `tag`, `attribute_id`, `basic_profile`) alongside `name` and `description`.
-   - Keep `dicom_element_fulltext_idx` on `:DicomElement` (`[n.name, n.keyword, n.tag, n.tag_hex, n.description]`).
-3. **Clinical Search Scope:**
-   - Keep clinical search scoped to `:Concept` (`concept_fulltext_idx` on `[n.display, n.code, n.synonyms]`), with `:CodeSystem` metadata joined onto `:Concept` hits as today.
-4. **Consolidated Hybrid Search Pipeline (`SearchService`):**
-   - Extract a shared in-memory candidate reranking helper (`_rerank_candidates_in_memory`) used by both `_search_clinical` and `_search_dicom`.
-   - Share `precomputed_query_vec` (`phrase_vec_map` in multi-phrase NLU expansion and single-query vector in single-phrase mode) and `candidate_vec_cache` across both clinical and DICOM search legs so query phrases and repeated candidate hits are embedded at most once per request.
-   - Remove `_DICOM_VECTOR_SEARCH_CYPHER` and `MatchSource.VECTOR`.
-5. **Existing Neo4j Database Migration Policy:**
-   - Update `.cypher` schema scripts only (no destructive auto-drop in `schema_loader.py`); document manual Cypher statements for dropping `embedding_vector_idx` and recreating `dicom_structure_fulltext_idx` on existing Neo4j instances.
+1. **Query vs. Document Embedding Semantics (Provider-Aware)**:
+   - On **`googleai` / `vertexai`**, pass Genkit `EmbeddingConfig(task_type=..., output_dimensionality=..., title=...)` natively via `ai.embed_many(..., config=...)`:
+     - `task_type="RETRIEVAL_QUERY"` for user search queries, expanded NLU search phrases, and related-concept modifier queries.
+     - `task_type="RETRIEVAL_DOCUMENT"` (and optional `title`) for candidate dictionary documents (Clinical `:Concept` and DICOM entities).
+   - On **`ollama`**, apply the explicit prompt prefixes when `ollama` is configured:
+     - Query (`RETRIEVAL_QUERY`): `f"task: search result | query: {text}"`
+     - Document (`RETRIEVAL_DOCUMENT`): `f"title: {title if title else 'none'} | text: {text}"`
+   - Also expose convenience async helpers `embed_document(text, config, *, title=None)` and `embed_query(query, config)` on `EmbeddingService`.
+2. **Global Inference Model (`inference-v1`)**:
+   - Switch `inference-v1` globally to `googleai` / `gemini-3.1-flash-lite`, so both NLU query expansion and AI Chat share the same configured inference backend.
+3. **Google AI Studio API Key Configuration**:
+   - Add `GOSMART_DS_GOOGLE_AI_API_KEY` to `Settings` with `AliasChoices("GOSMART_DS_GOOGLE_AI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY")` so `.env` values are always picked up by `pydantic-settings`.
+   - When `provider in {"googleai", "gemini"}`, prefer `GOOGLE_AI_API_KEY` and fall back to `VERTEX_AI_API_KEY` if only the Vertex key is configured.
+4. **Codebase Defaults & Documentation**:
+   - Update defaults in `core/config.py`, `.env.example`, `README.md`, and docs under `./docs` from `ollama` (`embeddinggemma-2:270m`, `gemma4:e2b`) to `googleai` (`gemini-embedding-2` @ `768` dims, `gemini-3.1-flash-lite`).
+   - Re-running `gosmart-ds bootstrap` (or `gosmart-dictionary-service bootstrap`) idempotently updates existing `:LLM_Config` nodes (`embedding-v1`, `inference-v1`) in Neo4j via `MERGE ... ON MATCH SET`.
 
 ---
 
 ## Proposed Code Changes
 
-### 1. Neo4j Schema & Loader ([`src/gosmart_dictionary_service/db/`](./src/gosmart_dictionary_service/db/))
+### 1. Configuration, Security & Seeded `:LLM_Config` Models
 
-- **Delete [`src/gosmart_dictionary_service/db/embedding_schema.cypher`](./src/gosmart_dictionary_service/db/embedding_schema.cypher).**
-- **Update [`src/gosmart_dictionary_service/db/schema_loader.py`](./src/gosmart_dictionary_service/db/schema_loader.py):**
-  - Remove `"embedding_schema.cypher"` from `SCHEMA_SCRIPT_FILES`, leaving:
+- **[`src/gosmart_dictionary_service/core/config.py`](./src/gosmart_dictionary_service/core/config.py)** (`Settings`):
+  - Update defaults:
+    - `VECTOR_EMBED_PROVIDER`: `"ollama"` -> `"googleai"`
+    - `VECTOR_EMBED_MODEL`: `"embeddinggemma-2:270m"` -> `"gemini-embedding-2"`
+    - `VECTOR_EMBED_DIMENSIONS`: keep `768` (supported `128`–`3072` on `gemini-embedding-2`)
+    - `INFERENCE_PROVIDER`: `"ollama"` -> `"googleai"`
+    - `INFERENCE_MODEL`: `"gemma4:e2b"` -> `"gemini-3.1-flash-lite"`
+  - Add `GOOGLE_AI_API_KEY: Optional[SecretStr]` with `validation_alias=AliasChoices("GOSMART_DS_GOOGLE_AI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY")`.
+  - Update field descriptions for embedding, inference, and Vertex/Google AI keys.
+- **[`src/gosmart_dictionary_service/core/security.py`](./src/gosmart_dictionary_service/core/security.py)** (`_lookup_env_or_settings`):
+  - Extend `Settings` fallback beyond `GOSMART_DS_*` so `${GEMINI_API_KEY}`, `${GOOGLE_API_KEY}`, and `${GOOGLE_GENAI_API_KEY}` also resolve from `get_settings().GOOGLE_AI_API_KEY` when defined only in `.env` (not exported in `os.environ`).
+- **[`src/gosmart_dictionary_service/model/llm_config.py`](./src/gosmart_dictionary_service/model/llm_config.py)**:
+  - Add `GOOGLE_AI_API_KEY_ENV_REF = "${GOSMART_DS_GOOGLE_AI_API_KEY}"`.
+  - Update `build_default_embedding_llm_config` and `build_default_inference_llm_config`:
+    - When `provider in {"googleai", "gemini"}`, set `api_key` to `GOOGLE_AI_API_KEY_ENV_REF` if `cfg.GOOGLE_AI_API_KEY` is set, else `VERTEX_AI_API_KEY_ENV_REF` if `cfg.VERTEX_AI_API_KEY` is set, else `""`.
+    - When `provider == "vertexai"`, set `api_key` to `VERTEX_AI_API_KEY_ENV_REF` if `cfg.VERTEX_AI_API_KEY` is set (falling back to `GOOGLE_AI_API_KEY_ENV_REF` if only Google AI key is set), else `""`.
+  - Add a shared helper `resolve_provider_api_key(config: LLM_Config, settings: Settings) -> str` so `EmbeddingService`, `ClinicalNLUService`, and `DictionaryChatService` share the exact same fallback resolution (`config.resolve_api_key()` -> `settings.GOOGLE_AI_API_KEY` / `settings.VERTEX_AI_API_KEY`) when an `LLM_Config` node has an empty `api_key` string and `.env` provides the key.
+
+### 2. Task-Type-Aware Runtime Embeddings (`model/embedding.py`, `service/embedding_service.py`)
+
+- **[`src/gosmart_dictionary_service/model/embedding.py`](./src/gosmart_dictionary_service/model/embedding.py)**:
+  - Export `EmbeddingTaskType = Literal["RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY", "SEMANTIC_SIMILARITY", "CLASSIFICATION", "CLUSTERING"]` (default `"RETRIEVAL_DOCUMENT"`).
+- **[`src/gosmart_dictionary_service/service/embedding_service.py`](./src/gosmart_dictionary_service/service/embedding_service.py)**:
+  - Update `_get_or_create_genkit_client(self, config: LLM_Config)` to resolve API key via `resolve_provider_api_key(config, self.settings)` so `.env`-loaded `GOSMART_DS_GOOGLE_AI_API_KEY` / `GEMINI_API_KEY` works even when `LLM_Config.api_key` is blank; retain `(ai, embedder_ref)` return value with canonical `EmbedderRef` (`googleai/gemini-embedding-2`, etc.).
+  - Update `compute_vectors` and `compute_vectors_sync` signatures:
     ```python
-    SCHEMA_SCRIPT_FILES: Tuple[str, ...] = (
-        "system_schema.cypher",
-        "dicom_schema.cypher",
-        "clinical_schema.cypher",
-    )
+    async def compute_vectors(
+        self,
+        texts: Sequence[str],
+        config: LLM_Config,
+        *,
+        task_type: EmbeddingTaskType = "RETRIEVAL_DOCUMENT",
+        titles: Optional[Sequence[Optional[str]]] = None,
+    ) -> List[List[float]]:
     ```
-  - Update module/function docstrings accordingly.
-- **Update [`src/gosmart_dictionary_service/db/dicom_schema.cypher`](./src/gosmart_dictionary_service/db/dicom_schema.cypher):**
-  - Expand `dicom_structure_fulltext_idx` so all structural and confidentiality DICOM entity types are searchable via Lucene:
-    ```cypher
-    CREATE FULLTEXT INDEX dicom_structure_fulltext_idx IF NOT EXISTS
-    FOR (n:DicomCIOD|DicomModule|DicomMacro|DicomSOPClass|DicomConfidentialityProfile)
-    ON EACH [
-      n.name,
-      n.description,
-      n.ciod_id,
-      n.module_id,
-      n.macro_id,
-      n.sop_class_uid,
-      n.ciod_name,
-      n.modality,
-      n.tag,
-      n.attribute_id,
-      n.basic_profile
-    ];
-    ```
+  - Validate `titles` length matches `texts` when `titles` is provided.
+  - Provider handling in `compute_vectors`:
+    - **`googleai` / `gemini` / `vertexai`**: pass `config=EmbeddingConfig(task_type=task_type, output_dimensionality=output_dim, title=...)` directly to `ai.embed_many(...)` so `RETRIEVAL_QUERY` and `RETRIEVAL_DOCUMENT` are properly differentiated by Google GenAI. If distinct non-`None` `titles` are provided in a batch for `RETRIEVAL_DOCUMENT`, group by `title` and run `embed_many` concurrently via `asyncio.gather`, preserving input ordering.
+    - **`ollama`**: format inputs with task prefixes (`f"task: search result | query: {t}"` for `RETRIEVAL_QUERY`, `f"title: {title or 'none'} | text: {t}"` for `RETRIEVAL_DOCUMENT`) and call `ai.embed_many(embedder=embedder_ref, content=formatted_texts)`.
+  - Add convenience methods on `EmbeddingService`:
+    - `async def embed_document(self, text: str, config: LLM_Config, *, title: Optional[str] = None) -> List[float]`
+    - `async def embed_query(self, query: str, config: LLM_Config) -> List[float]`
 
-### 2. Unified Hybrid Lucene + Runtime Rerank Search ([`src/gosmart_dictionary_service/service/search_service.py`](./src/gosmart_dictionary_service/service/search_service.py), [`src/gosmart_dictionary_service/model/search.py`](./src/gosmart_dictionary_service/model/search.py), [`src/gosmart_dictionary_service/service/chat_service.py`](./src/gosmart_dictionary_service/service/chat_service.py))
+### 3. Search Query vs. Document Separation (`service/search_service.py`)
 
-- **Remove Persisted Vector Index Querying:**
-  - Delete `_DICOM_VECTOR_SEARCH_CYPHER` (`CALL db.index.vector.queryNodes('embedding_vector_idx', ...)`).
-  - Remove `MatchSource.VECTOR` from `MatchSource` in [`model/search.py`](./src/gosmart_dictionary_service/model/search.py) and `_primary_source_label` in [`service/chat_service.py`](./src/gosmart_dictionary_service/service/chat_service.py).
-- **Complete DICOM Full-Text Projection:**
-  - Update `_DICOM_STRUCTURE_FULLTEXT_CYPHER` `RETURN` fields to include `n.tag AS tag`, `n.attribute_id AS attribute_id`, `n.basic_profile AS basic_profile`, `properties(n)['modality'] AS modality`, and `n.link_to_standard AS link_to_standard` so `DicomConfidentialityProfile` and `DicomSOPClass` rows hydrate with full metadata directly from Lucene hits.
-- **Contextual DICOM Runtime Embedding Text Builder (`_build_dicom_candidate_embedding_text`):**
-  - Construct deterministic, domain-contextualized strings for runtime candidate vectorization across all DICOM labels:
-    - `DicomElement`: `"DICOM Element {tag} {keyword} [{vr}]: {name} | {description[:360]}"`
-    - `DicomSOPClass`: `"DICOM SOP Class {sop_class_uid} ({ciod_name}, Modality {modality}): {name}"`
-    - `DicomCIOD`: `"DICOM CIOD ({ciod_id}, Modality {modality}): {name} | {description[:360]}"`
-    - `DicomModule`: `"DICOM Module ({module_id}): {name} | {description[:360]}"`
-    - `DicomMacro`: `"DICOM Macro ({macro_id}): {name} | {description[:360]}"`
-    - `DicomConfidentialityProfile`: `"DICOM PS3.15 Confidentiality Profile {tag} [{attribute_id}] (Basic Profile {basic_profile}): {name}"`
-- **Shared In-Memory Reranking Engine (`_rerank_candidates_in_memory`):**
-  - Consolidate runtime vectorization + cosine similarity scoring into a single helper used by both `_search_clinical` and `_search_dicom`:
-    1. Uses `precomputed_query_vec` when provided, otherwise embeds `[query_text]` via `_safe_embed_texts`.
-    2. Reuses `candidate_vec_cache` (`Dict[str, List[float]]`) across multi-phrase expansion calls; batch-embeds only uncached candidate texts in a single `_safe_embed_texts` call.
-    3. Computes `max(0.0, cosine_similarity(query_vec, cvec))` for every candidate in memory.
-- **Refactor `_search_dicom` to Match `_search_clinical`:**
-  - Accept `precomputed_query_vec: Optional[List[float]] = None` and `candidate_vec_cache: Optional[Dict[str, List[float]]] = None`.
-  - Retrieve candidate pool from `dicom_element_fulltext_idx` and `dicom_structure_fulltext_idx` (pool size `max(limit * 4, 24)` when semantic reranking is enabled, `max(limit * 2, 10)` otherwise) with entity-type and modality filtering.
-  - Rerank candidates in memory via `_rerank_candidates_in_memory`:
-    - When runtime embeddings succeed (`has_vec_rerank`): `blended = 0.65 * vec_score + 0.35 * norm_lex` (+ `0.05` exact keyword/tag token alignment bonus, capped at `0.99`), marking `[MatchSource.FULLTEXT, MatchSource.HYBRID]` when `vec_score > 0.0` (else `[MatchSource.FULLTEXT]`).
-    - When `use_semantic=False` or the embedding provider is offline: graceful lexical-only fallback (`0.85 * norm_lex`, `[MatchSource.FULLTEXT]`).
-- **Share Phrase Vectors & Candidate Cache Across Multi-Phrase & Single-Phrase Discovery:**
-  - Update `_execute_multi_phrase_discovery` and single-phrase `search()` so `phrase_vec_map` / `precomputed_query_vec` and `candidate_vec_cache` are passed to **both** `_search_clinical` and `_search_dicom` (including `SearchDomain.ALL` cross-domain searches).
+- **[`src/gosmart_dictionary_service/service/search_service.py`](./src/gosmart_dictionary_service/service/search_service.py)**:
+  - Update `_safe_embed_texts` to accept `task_type: EmbeddingTaskType = "RETRIEVAL_DOCUMENT"` and forward it to `self.embedding_service.compute_vectors(texts, embed_cfg, task_type=task_type)`.
+  - Update `_execute_multi_phrase_discovery`: embed `phrase_texts` with `task_type="RETRIEVAL_QUERY"`.
+  - Update `_rerank_candidates_in_memory`:
+    - When `precomputed_query_vec` is provided, embed `missing_texts` with `task_type="RETRIEVAL_DOCUMENT"`.
+    - When `precomputed_query_vec` is `None` (single-phrase mode), embed `[query_text]` with `task_type="RETRIEVAL_QUERY"` and `missing_texts` with `task_type="RETRIEVAL_DOCUMENT"` concurrently via `asyncio.gather` rather than concatenating query + documents into one `RETRIEVAL_DOCUMENT` batch.
+  - Update `_rerank_related_with_embeddings`: embed `[modifier_text]` with `task_type="RETRIEVAL_QUERY"` and candidate `texts` with `task_type="RETRIEVAL_DOCUMENT"` concurrently via `asyncio.gather`.
 
-### 3. Discontinue Persisted `:Embedding` Models, Actors, Services & Ingestion Flags
+### 4. Inference Services (`service/nlu_service.py`, `service/chat_service.py`)
 
-- **Models:**
-  - [`src/gosmart_dictionary_service/model/embedding.py`](./src/gosmart_dictionary_service/model/embedding.py): Remove persisted graph models (`DictionaryEmbeddingFieldTag`, `Embedding`, `EmbedsRelation`), keeping `DEFAULT_EMBEDDING_DIMENSION` and `normalize_and_truncate_vector`.
-  - [`src/gosmart_dictionary_service/model/actor_message.py`](./src/gosmart_dictionary_service/model/actor_message.py): Remove `ALLOWED_EMBEDDING_TARGET_LABELS`, `EmbeddingItem`, `EmbeddingBatchMessage`, and all `compute_embeddings` / `embedding_*` / `embed_*` / `contextual_embedding_text` fields on `DicomIngestMessage` and `ClinicalTermsIngestMessage`.
-- **Embedding Service (`Runtime Compute Only`):**
-  - [`src/gosmart_dictionary_service/service/embedding_service.py`](./src/gosmart_dictionary_service/service/embedding_service.py): Remove `EmbeddingBatchReport`, `_build_upsert_embeddings_cypher`, `find_existing_embedding_texts_sync`, `persist_embeddings_sync`, and `embed_items_sync`. Retain Genkit client lifecycle, `compute_vectors_sync`, and `compute_vectors`.
-- **Actors:**
-  - Delete [`src/gosmart_dictionary_service/actor/embedding_actor.py`](./src/gosmart_dictionary_service/actor/embedding_actor.py) and remove `EmbeddingActor` from [`src/gosmart_dictionary_service/actor/__init__.py`](./src/gosmart_dictionary_service/actor/__init__.py).
-  - Simplify [`src/gosmart_dictionary_service/actor/dicom_ingestion_actor.py`](./src/gosmart_dictionary_service/actor/dicom_ingestion_actor.py) and [`src/gosmart_dictionary_service/actor/clinical_terms_ingestion_actor.py`](./src/gosmart_dictionary_service/actor/clinical_terms_ingestion_actor.py) (retaining the Pykka Actor Model for multi-threaded/blocking Neo4j ingestion and `test_id` cleanup, removing `embedding_actor_ref` dispatch).
-- **Ingestors & CLI:**
-  - [`src/gosmart_dictionary_service/ingestor/dicom_ingestor.py`](./src/gosmart_dictionary_service/ingestor/dicom_ingestor.py): Remove `build_dicom_embedding_items`, `embedding_service` coupling, and embedding fields on `DicomIngestionOptions`, `DicomGraphPayload`, and `DicomIngestionReport`.
-  - [`src/gosmart_dictionary_service/ingestor/clinical_terms_ingestor.py`](./src/gosmart_dictionary_service/ingestor/clinical_terms_ingestor.py): Remove `build_concept_embedding_items`, `embedding_service` / `embedding_dispatch_fn` coupling, and embedding fields on `ClinicalIngestionOptions` and `ClinicalIngestionReport`.
-  - [`src/gosmart_dictionary_service/__main__.py`](./src/gosmart_dictionary_service/__main__.py): Remove `--compute-embeddings`, `--embedding-tag`, `--embedding-batch-size`, `--no-skip-existing-embeddings`, `--raw-embedding-text`, `--embed-all-concepts`, and `--embed-synonyms` CLI options and `EmbeddingActor` wiring from `ingest-dicom` and `ingest-clinical-terms`.
+- **[`src/gosmart_dictionary_service/service/nlu_service.py`](./src/gosmart_dictionary_service/service/nlu_service.py)** (`_get_or_create_genkit_client`):
+  - Resolve API key via `resolve_provider_api_key(config, self.settings)` so `.env` `GOSMART_DS_GOOGLE_AI_API_KEY` / `GEMINI_API_KEY` works out of the box.
+  - Update comments referencing `gemma4:e2b` to reflect `inference-v1` / `gemini-3.1-flash-lite`.
+- **[`src/gosmart_dictionary_service/service/chat_service.py`](./src/gosmart_dictionary_service/service/chat_service.py)** (`_get_or_create_genkit_client`):
+  - Resolve API key via `resolve_provider_api_key(config, self.settings)`.
+
+### 5. Environment Template, Documentation & Unit Tests
+
+- **[`.env.example`](./.env.example)**:
+  - Set `GOSMART_DS_VECTOR_EMBED_PROVIDER=googleai`, `GOSMART_DS_VECTOR_EMBED_MODEL=gemini-embedding-2`, `GOSMART_DS_VECTOR_EMBED_DIMENSIONS=768`, `GOSMART_DS_INFERENCE_PROVIDER=googleai`, `GOSMART_DS_INFERENCE_MODEL=gemini-3.1-flash-lite`.
+  - Add `# GOSMART_DS_GOOGLE_AI_API_KEY=your-gemini-ai-studio-api-key` and clarify Ollama/Vertex AI overrides as optional comments.
+- **Documentation (`AGENTS.md` §1)**:
+  - Update [`README.md`](./README.md), [`docs/design_notes/architecture.md`](./docs/design_notes/architecture.md), [`docs/zensical/docs/architecture.md`](./docs/zensical/docs/architecture.md), and [`docs/zensical/docs/getting-started/index.md`](./docs/zensical/docs/getting-started/index.md) with the new Google AI Studio defaults, `GOSMART_DS_GOOGLE_AI_API_KEY`, query vs. document `task_type` behavior, and note on re-running `gosmart-ds bootstrap` to update existing Neo4j `:LLM_Config` nodes.
+- **Tests (`AGENTS.md` §3–4)**:
+  - [`tests/unit/test_embedding_service.py`](./tests/unit/test_embedding_service.py): Test `googleai/gemini-embedding-2` (768 dims), `EmbeddingConfig` `task_type` (`RETRIEVAL_QUERY` vs. `RETRIEVAL_DOCUMENT`) and `title`, `embed_document` / `embed_query`, `ollama` prompt prefix formatting, and `.env`/`Settings` `GOOGLE_AI_API_KEY` fallback.
+  - [`tests/unit/test_system_group_llm_config.py`](./tests/unit/test_system_group_llm_config.py): Test new `googleai` defaults (`gemini-embedding-2`, `gemini-3.1-flash-lite`), `GOOGLE_AI_API_KEY_ENV_REF` + `VERTEX_AI_API_KEY` fallback, `${GEMINI_API_KEY}` Settings resolution, and explicit Ollama overrides.
+  - [`tests/unit/test_search_service.py`](./tests/unit/test_search_service.py): Update `_FakeEmbeddingService` to record `task_type`, assert query phrases/single queries use `RETRIEVAL_QUERY`, candidate documents use `RETRIEVAL_DOCUMENT`, and verify single-phrase and multi-phrase caching behavior.
+  - Update assertions in [`tests/unit/test_chat_service.py`](./tests/unit/test_chat_service.py), [`tests/unit/test_auth_api.py`](./tests/unit/test_auth_api.py), [`tests/unit/test_web_portal.py`](./tests/unit/test_web_portal.py), and [`tests/unit/test_nlu_service.py`](./tests/unit/test_nlu_service.py) where needed for default settings/provider coverage.
 
 ---
 
-## Manual Neo4j Index Migration (For Existing Databases)
+## Verification Plan
 
-Because `.cypher` schema scripts remain non-destructive (`IF NOT EXISTS`), run the following Cypher statements once against existing Neo4j instances before running `gosmart-dictionary-service init-schema`:
-
-```cypher
-// 1. Drop discontinued persisted :Embedding vector index & constraints
-DROP INDEX embedding_vector_idx IF EXISTS;
-DROP CONSTRAINT embedding_id_unique IF EXISTS;
-DROP INDEX embedding_model_tag_idx IF EXISTS;
-DROP INDEX embedding_test_id_idx IF EXISTS;
-
-// 2. Drop dicom_structure_fulltext_idx so init-schema recreates it with DicomConfidentialityProfile & expanded fields
-DROP INDEX dicom_structure_fulltext_idx IF EXISTS;
-
-// 3. (Optional) Remove legacy persisted :Embedding nodes in batches to reclaim disk/RAM
-// MATCH (e:Embedding) CALL { WITH e DETACH DELETE e } IN TRANSACTIONS OF 5000 ROWS;
-```
-
----
-
-## Testing & Documentation Plan
-
-1. **Unit Tests:**
-   - [`tests/unit/test_search_service.py`](./tests/unit/test_search_service.py):
-     - Replace `_DICOM_VECTOR_SEARCH_CYPHER` / `embedding_vector_idx` mocks with tests verifying DICOM hybrid Lucene + local in-memory runtime vector reranking (`MatchSource.FULLTEXT` + `MatchSource.HYBRID`), `_build_dicom_candidate_embedding_text` across all DICOM labels (including `DicomConfidentialityProfile`), shared `phrase_vec_map` & `candidate_vec_cache` across multi-phrase LLM query expansion, and graceful lexical fallback when embeddings are disabled or offline.
-   - [`tests/unit/test_embedding_service.py`](./tests/unit/test_embedding_service.py):
-     - Focus unit tests on `normalize_and_truncate_vector`, Genkit provider client caching (`ollama`, `googleai`, `vertexai`), `compute_vectors_sync`, and async `compute_vectors` (removing `EmbeddingActor` and Neo4j `:Embedding` persistence tests).
-   - [`tests/unit/test_dicom_ingestor.py`](./tests/unit/test_dicom_ingestor.py) & [`tests/unit/test_clinical_terms_ingestor.py`](./tests/unit/test_clinical_terms_ingestor.py):
-     - Update ingestion service, Pykka ingestion actor, and CLI tests to reflect removal of `EmbeddingActor` and `--compute-embeddings`.
-   - [`tests/unit/test_clinical_models.py`](./tests/unit/test_clinical_models.py), [`tests/unit/test_system_group_llm_config.py`](./tests/unit/test_system_group_llm_config.py), & [`tests/unit/test_chat_service.py`](./tests/unit/test_chat_service.py):
-     - Update schema loader assertions (`SCHEMA_SCRIPT_FILES` without `embedding_schema.cypher`, expanded `dicom_structure_fulltext_idx` with `DicomConfidentialityProfile`), remove `Embedding` / `EmbedsRelation` model tests, and update `MatchSource` assertions in `test_chat_service.py`.
-2. **Neo4j Integration Tests (Pre-Test `test_id` Cleanup Only per `AGENTS.md` §3–4):**
-   - [`tests/integration/test_dicom_pipeline_neo4j.py`](./tests/integration/test_dicom_pipeline_neo4j.py) & [`tests/integration/test_clinical_terms_pipeline_neo4j.py`](./tests/integration/test_clinical_terms_pipeline_neo4j.py):
-     - Verify Pykka `DicomIngestionActor` and `ClinicalTermsIngestionActor` end-to-end against live Neo4j without `:Embedding` node persistence, preserving post-test `test_id` data for inspection.
-   - [`tests/integration/test_search_service_neo4j.py`](./tests/integration/test_search_service_neo4j.py):
-     - Verify DICOM Lucene retrieval + runtime in-memory vector reranking + LLM query expansion across `DicomElement`, structural nodes (`DicomCIOD` / `DicomModule` / `DicomSOPClass`), and `DicomConfidentialityProfile`.
-3. **Documentation Updates (`AGENTS.md` §1):**
-   - Update [`README.md`](./README.md), [`docs/design_notes/architecture.md`](./docs/design_notes/architecture.md), [`docs/zensical/docs/architecture.md`](./docs/zensical/docs/architecture.md), [`docs/zensical/docs/getting-started/index.md`](./docs/zensical/docs/getting-started/index.md), and [`.env.example`](./.env.example) to reflect the unified Lucene + runtime in-memory vector rerank architecture, removal of persisted `:Embedding` / `embedding_vector_idx` and `--compute-embeddings` CLI flags, and manual Neo4j index migration steps.
-
----
-
-## Verification Gate (Post-Approval)
-
-```bash
-uv run ruff check .
-uv run ruff format --check .
-uv run pytest tests/unit -v
-uv run pytest tests/integration/test_dicom_pipeline_neo4j.py tests/integration/test_clinical_terms_pipeline_neo4j.py tests/integration/test_search_service_neo4j.py -v
-uv run --group docs zensical build --strict --clean
-```
+1. **Ruff Lint & Format Gate (`AGENTS.md` §2)**:
+   ```bash
+   uv run ruff check .
+   uv run ruff format --check .
+   ```
+2. **Unit Test Suite**:
+   ```bash
+   uv run pytest tests/unit -v
+   ```
+3. **Documentation Build**:
+   ```bash
+   uv run --group docs zensical build --strict --clean
+   ```
+4. **Live Smoke Check (optional if `GOSMART_DS_GOOGLE_AI_API_KEY` and Neo4j are active)**:
+   - Run `uv run gosmart-ds bootstrap` to update `embedding-v1` and `inference-v1` in Neo4j, and verify `embed_query` / `embed_document` vector lengths (768) and NLU phrase expansion with `googleai/gemini-3.1-flash-lite`.

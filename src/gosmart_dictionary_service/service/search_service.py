@@ -13,6 +13,7 @@ from typing import Any, Dict, List, LiteralString, Optional, Set, Tuple, TypeVar
 from gosmart_dictionary_service.core.config import Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
+from gosmart_dictionary_service.model.embedding import EmbeddingTaskType
 from gosmart_dictionary_service.model.llm_config import DEFAULT_EMBEDDING_CONFIG_TAG
 from gosmart_dictionary_service.model.search import (
     DEFAULT_UNIFIED_ENTITY_TYPES,
@@ -1858,7 +1859,12 @@ class SearchService:
         candidate_vec_cache: Optional[Dict[str, List[float]]] = {} if rerank_with_embeddings else None
         if rerank_with_embeddings and (len(weighted_phrases) > 1 or (clinical_requested and bool(dicom_labels))):
             phrase_texts = [p[0] for p in weighted_phrases]
-            vecs = await self._safe_embed_texts(phrase_texts, embedding_tag=embedding_tag, warnings=warnings)
+            vecs = await self._safe_embed_texts(
+                phrase_texts,
+                embedding_tag=embedding_tag,
+                warnings=warnings,
+                task_type="RETRIEVAL_QUERY",
+            )
             if vecs is not None and len(vecs) == len(phrase_texts):
                 phrase_vec_map = {txt: vec for txt, vec in zip(phrase_texts, vecs)}
 
@@ -2104,6 +2110,7 @@ class SearchService:
                     missing_texts,
                     embedding_tag=embedding_tag,
                     warnings=warnings,
+                    task_type="RETRIEVAL_DOCUMENT",
                 )
                 if missing_vecs is not None and len(missing_vecs) == len(missing_ids):
                     for cid, cvec in zip(missing_ids, missing_vecs):
@@ -2117,15 +2124,39 @@ class SearchService:
                     if cid not in vector_scores and cid in candidate_vec_cache:
                         vector_scores[cid] = cosine_similarity(q_vec, candidate_vec_cache[cid])
         else:
-            texts_to_embed = [query_text, *[candidate_text_fn(cid, candidates[cid]) for cid in missing_ids]]
-            vectors = await self._safe_embed_texts(
-                texts_to_embed,
-                embedding_tag=embedding_tag,
-                warnings=warnings,
-            )
-            if vectors is not None and len(vectors) == len(missing_ids) + 1:
-                q_vec_single = vectors[0]
-                for cid, cand_vec in zip(missing_ids, vectors[1:]):
+            missing_texts = [candidate_text_fn(cid, candidates[cid]) for cid in missing_ids]
+            if missing_texts:
+                q_vecs, missing_vecs = await asyncio.gather(
+                    self._safe_embed_texts(
+                        [query_text],
+                        embedding_tag=embedding_tag,
+                        warnings=warnings,
+                        task_type="RETRIEVAL_QUERY",
+                    ),
+                    self._safe_embed_texts(
+                        missing_texts,
+                        embedding_tag=embedding_tag,
+                        warnings=warnings,
+                        task_type="RETRIEVAL_DOCUMENT",
+                    ),
+                )
+            else:
+                q_vecs = await self._safe_embed_texts(
+                    [query_text],
+                    embedding_tag=embedding_tag,
+                    warnings=warnings,
+                    task_type="RETRIEVAL_QUERY",
+                )
+                missing_vecs = []
+
+            if (
+                q_vecs is not None
+                and len(q_vecs) == 1
+                and missing_vecs is not None
+                and len(missing_vecs) == len(missing_ids)
+            ):
+                q_vec_single = q_vecs[0]
+                for cid, cand_vec in zip(missing_ids, missing_vecs):
                     if candidate_vec_cache is not None:
                         candidate_vec_cache[cid] = cand_vec
                     vector_scores[cid] = cosine_similarity(q_vec_single, cand_vec)
@@ -2407,13 +2438,28 @@ class SearchService:
             f"({r.relationship_id}) {' '.join(r.shared_axes)}".strip()
             for r in related
         ]
-        vectors = await self._safe_embed_texts([modifier_text, *texts], embedding_tag=embedding_tag, warnings=warnings)
-        if vectors is None or len(vectors) != len(related) + 1:
+        if not related:
+            return related
+        q_vecs, cand_vecs = await asyncio.gather(
+            self._safe_embed_texts(
+                [modifier_text],
+                embedding_tag=embedding_tag,
+                warnings=warnings,
+                task_type="RETRIEVAL_QUERY",
+            ),
+            self._safe_embed_texts(
+                texts,
+                embedding_tag=embedding_tag,
+                warnings=warnings,
+                task_type="RETRIEVAL_DOCUMENT",
+            ),
+        )
+        if q_vecs is None or len(q_vecs) != 1 or cand_vecs is None or len(cand_vecs) != len(related):
             return related
 
-        q_vec = vectors[0]
+        q_vec = q_vecs[0]
         reranked: List[RelatedConceptHit] = []
-        for item, vec in zip(related, vectors[1:]):
+        for item, vec in zip(related, cand_vecs):
             sim = cosine_similarity(q_vec, vec)
             blended = round(0.70 * sim + 0.30 * item.score, 4)
             reranked.append(item.model_copy(update={"score": blended}))
@@ -2426,6 +2472,7 @@ class SearchService:
         *,
         embedding_tag: str,
         warnings: List[str],
+        task_type: EmbeddingTaskType = "RETRIEVAL_DOCUMENT",
     ) -> Optional[List[List[float]]]:
         try:
             embed_cfg = await self.llm_config_service.get_llm_config_by_tag(
@@ -2437,7 +2484,7 @@ class SearchService:
                 if msg not in warnings:
                     warnings.append(msg)
                 return None
-            return await self.embedding_service.compute_vectors(texts, embed_cfg)
+            return await self.embedding_service.compute_vectors(texts, embed_cfg, task_type=task_type)
         except Exception as exc:
             logger.warning("search_embedding_fallback", tag=embedding_tag, error=str(exc))
             msg = f"Embedding provider unavailable ({exc.__class__.__name__}); falling back to lexical/graph ranking."

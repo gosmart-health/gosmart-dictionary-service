@@ -1,12 +1,20 @@
-"""Runtime vector embedding dimensionality constants and L2 normalization helpers."""
+"""Runtime vector embedding dimensionality constants, task types, and L2 normalization helpers."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 DEFAULT_EMBEDDING_VECTOR_DIMENSIONS: int = 768
+
+EmbeddingTaskType = Literal[
+    "RETRIEVAL_DOCUMENT",
+    "RETRIEVAL_QUERY",
+    "SEMANTIC_SIMILARITY",
+    "CLASSIFICATION",
+    "CLUSTERING",
+]
 
 
 def normalize_and_truncate_vector(
@@ -47,5 +55,6 @@ def normalize_and_truncate_vector(
 
 __all__ = [
     "DEFAULT_EMBEDDING_VECTOR_DIMENSIONS",
+    "EmbeddingTaskType",
     "normalize_and_truncate_vector",
 ]
