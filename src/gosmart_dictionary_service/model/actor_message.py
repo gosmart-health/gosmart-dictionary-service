@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
 from gosmart_dictionary_service.model.clinical.constants import ClinicalIngestionProfile
+from gosmart_dictionary_service.model.embedding import EmbeddingTaskType
+from gosmart_dictionary_service.model.llm_config import LLM_Config
 
 
 class DicomIngestMessage(BaseModel):
@@ -209,9 +211,76 @@ class ClinicalTermsCleanupMessage(BaseModel):
         return v.strip()
 
 
+class GraphQueryMessage(BaseModel):
+    """Validated read-query payload for ``GraphQueryActor`` worker pools."""
+
+    type: Literal["EXECUTE_READ"] = Field(
+        default="EXECUTE_READ",
+        description="Actor message discriminator",
+    )
+    query: str = Field(..., min_length=1, description="Cypher read query string")
+    parameters: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Bound Cypher query parameters",
+    )
+    database: Optional[str] = Field(
+        default=None,
+        description="Optional Neo4j database name override",
+    )
+
+
+class EmbedTextsMessage(BaseModel):
+    """Validated embedding payload for ``EmbeddingActor`` worker pools."""
+
+    type: Literal["EMBED_TEXTS"] = Field(
+        default="EMBED_TEXTS",
+        description="Actor message discriminator",
+    )
+    texts: List[str] = Field(default_factory=list, description="Ordered texts to embed")
+    config: LLM_Config = Field(..., description="Active embedding LLM_Config")
+    task_type: EmbeddingTaskType = Field(
+        default="RETRIEVAL_DOCUMENT",
+        description="Genkit/Gemini task type for embedding semantics",
+    )
+    titles: Optional[List[Optional[str]]] = Field(
+        default=None,
+        description="Optional per-document titles matching texts order",
+    )
+    use_cache: bool = Field(
+        default=True,
+        description="Consult and populate the shared ephemeral in-memory EmbeddingCache",
+    )
+
+
+class ExpandQueryPhrasesMessage(BaseModel):
+    """Validated LLM query expansion payload for ``LLMExpansionActor`` worker pools."""
+
+    type: Literal["EXPAND_QUERY_PHRASES"] = Field(
+        default="EXPAND_QUERY_PHRASES",
+        description="Actor message discriminator",
+    )
+    seed_query: str = Field(..., min_length=1, description="Primary or code-resolved seed query")
+    raw_query: str = Field(default="", description="Original raw user query string")
+    normalized_query: str = Field(default="", description="Locally normalized query string")
+    context_notes: List[str] = Field(
+        default_factory=list,
+        description="Optional reverse-looked-up dictionary context lines",
+    )
+    max_phrases: int = Field(
+        default=3,
+        ge=0,
+        le=10,
+        description="Maximum number of alternate search phrases to synthesize",
+    )
+    config: LLM_Config = Field(..., description="Active inference LLM_Config")
+
+
 __all__ = [
     "DicomIngestMessage",
     "DicomCleanupMessage",
     "ClinicalTermsIngestMessage",
     "ClinicalTermsCleanupMessage",
+    "GraphQueryMessage",
+    "EmbedTextsMessage",
+    "ExpandQueryPhrasesMessage",
 ]

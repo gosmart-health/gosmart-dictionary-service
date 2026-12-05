@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Coroutine, Sequence
 from typing import Any, Dict, List, LiteralString, Optional, Set, Tuple, TypeVar
 
+from gosmart_dictionary_service.actor.pool import search_actor_runtime
 from gosmart_dictionary_service.core.config import Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
@@ -19,6 +20,7 @@ from gosmart_dictionary_service.model.search import (
     DEFAULT_UNIFIED_ENTITY_TYPES,
     DICOM_ENTITY_TYPES,
     EntityNeighborhood,
+    ExtractedCodeEntity,
     FHIRCoding,
     GraphEdgeView,
     GraphNodeView,
@@ -46,6 +48,11 @@ from gosmart_dictionary_service.service.system_service import DEFAULT_GROUP_CODE
 logger = get_logger("gosmart_ds.search")
 
 _T = TypeVar("_T")
+
+_ClinicalPhraseResult = Tuple[Dict[str, Dict[str, Any]], Dict[str, float], Dict[str, Set[MatchSource]], Dict[str, int]]
+_DicomPhraseResult = Tuple[Dict[str, Dict[str, Any]], Dict[str, float], Dict[str, Set[MatchSource]]]
+_PhraseBundle = Tuple[Optional[_ClinicalPhraseResult], Optional[_DicomPhraseResult]]
+
 
 _DICOM_STRUCTURAL_LABELS: frozenset[str] = frozenset(
     {
@@ -723,13 +730,9 @@ def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     """Compute cosine similarity between two numeric vectors (handles non-unit vectors safely)."""
     if len(vec_a) != len(vec_b) or not vec_a:
         return 0.0
-    dot = 0.0
-    norm_a = 0.0
-    norm_b = 0.0
-    for a, b in zip(vec_a, vec_b):
-        dot += a * b
-        norm_a += a * a
-        norm_b += b * b
+    dot = math.sumprod(vec_a, vec_b)
+    norm_a = math.sumprod(vec_a, vec_a)
+    norm_b = math.sumprod(vec_b, vec_b)
     denom = math.sqrt(norm_a) * math.sqrt(norm_b)
     if denom <= 0.0:
         return 0.0
@@ -991,7 +994,7 @@ class SearchService:
     ) -> None:
         self.settings = settings or get_settings()
         self.client = client or neo4j_client
-        self.llm_config_service = LLMConfigService(client=self.client)
+        self.llm_config_service = LLMConfigService(client=self.client, settings=self.settings)
         self.embedding_service = embedding_service or EmbeddingService(
             client=self.client,
             llm_config_service=self.llm_config_service,
@@ -1003,6 +1006,37 @@ class SearchService:
             llm_config_service=self.llm_config_service,
             settings=self.settings,
         )
+
+    def _use_graph_actor(self) -> bool:
+        return self.settings.SEARCH_ACTORS_ENABLED and self.client is neo4j_client
+
+    def _use_embedding_actor(self) -> bool:
+        return (
+            self.settings.SEARCH_ACTORS_ENABLED
+            and self.client is neo4j_client
+            and isinstance(self.embedding_service, EmbeddingService)
+            and self.embedding_service._embed_fn is None
+        )
+
+    async def _execute_read(
+        self,
+        query: str,
+        parameters: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        if self._use_graph_actor():
+            return await search_actor_runtime.execute_read_async(
+                query,
+                parameters,
+                settings=self.settings,
+                client=self.client,
+            )
+        return await self.client.execute_query(query, parameters)
+
+    @staticmethod
+    def _merge_warnings(target: List[str], additions: Sequence[str]) -> None:
+        for msg in additions:
+            if msg and msg not in target:
+                target.append(msg)
 
     # -------------------------------------------------------------------------
     # High-Level Unified Entrypoint
@@ -1031,10 +1065,18 @@ class SearchService:
         t0 = time.perf_counter()
         norm_test_id = normalize_test_id(test_id)
         warnings: List[str] = []
+        context_notes: List[str] = []
+        should_expand = False
 
-        if isinstance(self.nlu_service, (ClinicalNLUService, StubNLUService)):
-            if isinstance(self.nlu_service, ClinicalNLUService) and self._owns_default_nlu:
+        if isinstance(self.nlu_service, ClinicalNLUService):
+            if self._owns_default_nlu:
                 self.nlu_service.llm_config_service = self.llm_config_service
+            nlu, context_notes, should_expand = await self.nlu_service.prepare_parse_async(
+                query,
+                test_id=norm_test_id,
+                expand_with_llm=expand_with_llm,
+            )
+        elif isinstance(self.nlu_service, StubNLUService):
             nlu = await self.nlu_service.parse_async(
                 query,
                 test_id=norm_test_id,
@@ -1043,9 +1085,7 @@ class SearchService:
         else:
             nlu = await self.nlu_service.parse_async(query)
 
-        for nlu_warning in nlu.warnings:
-            if nlu_warning not in warnings:
-                warnings.append(nlu_warning)
+        self._merge_warnings(warnings, nlu.warnings)
 
         explicit_entity_types = normalize_entity_types(entity_types)
         target_entity_types = self._resolve_entity_types(explicit_entity_types, nlu)
@@ -1104,49 +1144,26 @@ class SearchService:
             )
 
         # 2) Unified Discovery Pipeline (SEARCH & EXACT_LOOKUP):
-        #    a) Resolve deterministic exact codes at probability 1.0
-        #    b) Run hybrid Lucene + Vector search across Clinical + DICOM for the reverse-looked-up
-        #       rewritten query and LLM-synthesized alternate phrases at discounted probabilities
+        #    Wave 1 runs deterministic lookups, LLM phrase synthesis, primary query embedding,
+        #    and primary Clinical/DICOM retrieval + candidate embedding concurrently.
+        #    Wave 2 runs synthesized phrases concurrently and batch-embeds only delta candidates.
         deterministic_by_id: Dict[str, SearchHit] = {}
-        for entity in nlu.extracted_codes:
-            if entity.is_schema_loaded is False or entity.resolved is False:
-                continue
-            if entity.vocabulary_id in {"DICOM_TAG", "DICOM_UID"}:
-                det_hit = await self.lookup_dicom(
-                    entity.code,
-                    include_related=include_related,
-                    related_limit=related_limit,
-                    test_id=norm_test_id,
-                )
-            else:
-                det_hit = await self.lookup_code(
-                    entity.vocabulary_id,
-                    entity.code,
-                    include_related=include_related,
-                    related_direction=related_direction,
-                    include_shared_attributes=include_shared_attributes,
-                    related_limit=related_limit,
-                    test_id=norm_test_id,
-                )
+        det_resolved_eagerly = False
+        if nlu.extracted_codes and nlu.rewritten_query is None:
+            det_warnings: List[str] = []
+            deterministic_by_id = await self._lookup_deterministic_codes(
+                nlu.extracted_codes,
+                include_related=include_related,
+                related_direction=related_direction,
+                include_shared_attributes=include_shared_attributes,
+                related_limit=related_limit,
+                test_id=norm_test_id,
+                warnings=det_warnings,
+            )
+            self._merge_warnings(warnings, det_warnings)
+            det_resolved_eagerly = True
 
-            if det_hit is not None:
-                entity.resolved = True
-                if not entity.resolved_display:
-                    entity.resolved_display = det_hit.coding.display
-                deterministic_by_id.setdefault(det_hit.id, det_hit)
-            elif entity.resolved is None:
-                entity.resolved = False
-                label = entity.raw_span or f"{entity.vocabulary_id} {entity.code}"
-                msg = f"Code '{label}' was not found in the active dictionary database and was skipped."
-                if msg not in warnings:
-                    warnings.append(msg)
-
-        has_deterministic = bool(deterministic_by_id)
-        weighted_phrases = self._build_weighted_discovery_phrases(
-            query=query,
-            nlu=nlu,
-            has_deterministic=has_deterministic,
-        )
+        primary_phrase = self._resolve_primary_discovery_phrase(query=query, nlu=nlu)
 
         # When codes were extracted, search BOTH Clinical Concepts and DICOM entities by default
         # so queries like "LOINC 87279-6" discover related terminology & DICOM attributes together.
@@ -1159,10 +1176,18 @@ class SearchService:
 
         expansion_vocabs = explicit_vocabs if nlu.extracted_codes else resolved_vocabs
 
-        discovered_hits = await self._execute_multi_phrase_discovery(
-            weighted_phrases=weighted_phrases,
-            deterministic_ids=set(deterministic_by_id.keys()),
-            has_deterministic=has_deterministic,
+        discovered_hits = await self._execute_two_wave_discovery(
+            query=query,
+            nlu=nlu,
+            context_notes=context_notes,
+            should_expand=should_expand,
+            primary_phrase=primary_phrase,
+            deterministic_by_id=deterministic_by_id,
+            det_resolved_eagerly=det_resolved_eagerly,
+            include_related=include_related,
+            related_direction=related_direction,
+            include_shared_attributes=include_shared_attributes,
+            related_limit=related_limit,
             entity_types=expansion_entity_types,
             vocabularies=expansion_vocabs,
             domains=resolved_domains,
@@ -1220,7 +1245,7 @@ class SearchService:
         norm_test_id = normalize_test_id(test_id)
         rows: List[Dict[str, Any]] = []
         for candidate_vocab in _vocab_lookup_candidates(vocabulary_id):
-            rows = await self.client.execute_query(
+            rows = await self._execute_read(
                 _LOOKUP_CONCEPT_CYPHER,
                 {"vocab": candidate_vocab, "code": code.strip(), "test_id": norm_test_id},
             )
@@ -1273,7 +1298,7 @@ class SearchService:
         norm_test_id = normalize_test_id(test_id)
 
         if raw.startswith("1.2.840.10008."):
-            rows = await self.client.execute_query(
+            rows = await self._execute_read(
                 _LOOKUP_DICOM_SOP_CYPHER,
                 {"uid": raw, "test_id": norm_test_id},
             )
@@ -1282,7 +1307,7 @@ class SearchService:
             return _build_dicom_hit(rows[0], score=1.0, match_sources=[MatchSource.EXACT_CODE])
 
         tag_hex, tag_formatted = _normalize_dicom_tag(raw)
-        rows = await self.client.execute_query(
+        rows = await self._execute_read(
             _LOOKUP_DICOM_ELEMENT_CYPHER,
             {
                 "tag_hex": tag_hex,
@@ -1297,7 +1322,7 @@ class SearchService:
         row = rows[0]
         related: List[RelatedConceptHit] = []
         if include_related:
-            rel_rows = await self.client.execute_query(
+            rel_rows = await self._execute_read(
                 _DICOM_ELEMENT_RELATED_CYPHER,
                 {"node_id": row["id"], "limit": related_limit, "test_id": norm_test_id},
             )
@@ -1356,31 +1381,44 @@ class SearchService:
             if existing is None or hit.score > existing.score:
                 deduped[hit.id] = hit
 
-        # 1) Forward edges: (c)-[:IS_A|MAPS_TO|REPLACED_BY|HAS_ATTRIBUTE]->(dst)
+        # Launch Forward, Reverse, and 2-hop Shared-Attribute branches concurrently
+        branch_tasks: List[Coroutine[Any, Any, List[Dict[str, Any]]]] = []
+        branch_names: List[str] = []
         if direction in {RelationDirection.FORWARD, RelationDirection.BOTH}:
-            fwd_rows = await self.client.execute_query(_RELATED_FORWARD_CYPHER, base_params)
-            for row in fwd_rows:
-                reason = _map_rel_type_to_reason(str(row["rel_type"]), RelationDirection.FORWARD)
-                _register(self._row_to_related_hit(row, RelationDirection.FORWARD, reason))
-
-        # 2) Reverse edges: (src)-[:IS_A|MAPS_TO|REPLACED_BY|HAS_ATTRIBUTE]->(c)
+            branch_names.append("fwd")
+            branch_tasks.append(self._execute_read(_RELATED_FORWARD_CYPHER, base_params))
         if direction in {RelationDirection.REVERSE, RelationDirection.BOTH}:
-            rev_rows = await self.client.execute_query(_RELATED_REVERSE_CYPHER, base_params)
-            for row in rev_rows:
-                reason = _map_rel_type_to_reason(str(row["rel_type"]), RelationDirection.REVERSE)
-                _register(self._row_to_related_hit(row, RelationDirection.REVERSE, reason))
+            branch_names.append("rev")
+            branch_tasks.append(self._execute_read(_RELATED_REVERSE_CYPHER, base_params))
 
-        # 3) 2-hop shared-attribute discovery (Forward -> Reverse across specific non-hub axes)
+        shared_params: Dict[str, Any] = {}
         if include_shared_attributes:
             shared_params = {
                 **base_params,
                 "max_axis_degree": _MAX_SHARED_AXIS_DEGREE,
                 "min_shared_axes": max(1, min_shared_axes),
             }
-            shared_rows = await self.client.execute_query(_RELATED_SHARED_ATTRS_CYPHER, shared_params)
+            branch_names.append("shared")
+            branch_tasks.append(self._execute_read(_RELATED_SHARED_ATTRS_CYPHER, shared_params))
+
+        branch_results: List[List[Dict[str, Any]]] = list(await asyncio.gather(*branch_tasks)) if branch_tasks else []
+        by_branch: Dict[str, List[Dict[str, Any]]] = dict(zip(branch_names, branch_results))
+
+        if "fwd" in by_branch:
+            for row in by_branch["fwd"]:
+                reason = _map_rel_type_to_reason(str(row["rel_type"]), RelationDirection.FORWARD)
+                _register(self._row_to_related_hit(row, RelationDirection.FORWARD, reason))
+
+        if "rev" in by_branch:
+            for row in by_branch["rev"]:
+                reason = _map_rel_type_to_reason(str(row["rel_type"]), RelationDirection.REVERSE)
+                _register(self._row_to_related_hit(row, RelationDirection.REVERSE, reason))
+
+        if include_shared_attributes:
+            shared_rows: List[Dict[str, Any]] = by_branch.get("shared", [])
             if not shared_rows and min_shared_axes > 1:
                 shared_params["min_shared_axes"] = 1
-                shared_rows = await self.client.execute_query(_RELATED_SHARED_ATTRS_CYPHER, shared_params)
+                shared_rows = await self._execute_read(_RELATED_SHARED_ATTRS_CYPHER, shared_params)
 
             for row in shared_rows:
                 shared_count = int(row.get("shared_count") or 1)
@@ -1417,7 +1455,7 @@ class SearchService:
         bounded_depth = max(1, min(int(max_depth), 8))
         norm_test_id = normalize_test_id(test_id)
         query = _EXPAND_DESCENDANTS_CYPHER_TEMPLATE.format(max_depth=bounded_depth)
-        rows = await self.client.execute_query(
+        rows = await self._execute_read(
             query,
             {
                 "vocab": vocabulary_id.strip(),
@@ -1453,7 +1491,7 @@ class SearchService:
         """Translate a concept across code systems via direct and 2-hop ``[:MAPS_TO]`` paths."""
         norm_test_id = normalize_test_id(test_id)
         target_vocabs = [v.strip() for v in target_vocabularies if v and v.strip()] if target_vocabularies else None
-        rows = await self.client.execute_query(
+        rows = await self._execute_read(
             _CROSSWALK_CYPHER,
             {
                 "vocab": vocabulary_id.strip(),
@@ -1490,7 +1528,7 @@ class SearchService:
         bounded_depth = max(1, min(int(max_depth), 15))
         norm_test_id = normalize_test_id(test_id)
         query = _SUBSUMES_CYPHER_TEMPLATE.format(max_depth=bounded_depth)
-        rows = await self.client.execute_query(
+        rows = await self._execute_read(
             query,
             {
                 "a_vocab": ancestor_vocabulary.strip(),
@@ -1539,7 +1577,7 @@ class SearchService:
         if node_id and str(node_id).strip():
             clean_id = str(node_id).strip()
             if parsed_et in (None, SearchEntityType.CONCEPT):
-                c_rows = await self.client.execute_query(
+                c_rows = await self._execute_read(
                     _LOOKUP_CONCEPT_BY_ID_CYPHER,
                     {"node_id": clean_id, "test_id": norm_test_id},
                 )
@@ -1561,7 +1599,7 @@ class SearchService:
                     )
 
             if seed is None and (parsed_et is None or parsed_et in DICOM_ENTITY_TYPES):
-                d_rows = await self.client.execute_query(
+                d_rows = await self._execute_read(
                     _LOOKUP_DICOM_BY_ID_CYPHER,
                     {"node_id": clean_id, "test_id": norm_test_id},
                 )
@@ -1608,7 +1646,7 @@ class SearchService:
                     if parsed_et in DICOM_ENTITY_TYPES
                     else [et.value for et in sorted(DICOM_ENTITY_TYPES, key=lambda x: x.value)]
                 )
-                s_rows = await self.client.execute_query(
+                s_rows = await self._execute_read(
                     _LOOKUP_DICOM_STRUCTURE_BY_CODE_CYPHER,
                     {"labels": target_labels, "code": clean_code, "test_id": norm_test_id},
                 )
@@ -1638,7 +1676,7 @@ class SearchService:
         et = SearchEntityType(str(row.get("entity_type") or SearchEntityType.DICOM_ELEMENT.value))
         node_id = str(row["id"])
         if et == SearchEntityType.DICOM_ELEMENT:
-            rel_rows = await self.client.execute_query(
+            rel_rows = await self._execute_read(
                 _DICOM_ELEMENT_RELATED_CYPHER,
                 {"node_id": node_id, "limit": related_limit, "test_id": test_id},
             )
@@ -1663,7 +1701,7 @@ class SearchService:
         limit: int,
         test_id: Optional[str],
     ) -> List[RelatedConceptHit]:
-        rel_rows = await self.client.execute_query(
+        rel_rows = await self._execute_read(
             _DICOM_STRUCTURE_RELATED_CYPHER,
             {"node_id": node_id, "limit": limit, "test_id": test_id},
         )
@@ -1783,6 +1821,71 @@ class SearchService:
         return sorted(DEFAULT_UNIFIED_ENTITY_TYPES, key=lambda et: et.value)
 
     @staticmethod
+    def _resolve_primary_discovery_phrase(*, query: str, nlu: NLUParseResult) -> str:
+        """Resolve the primary discovery phrase without waiting on LLM phrase synthesis."""
+        if nlu.rewritten_query is not None:
+            return nlu.rewritten_query.strip()
+        if nlu.extracted_codes and all(e.resolved is False for e in nlu.extracted_codes):
+            # Guardrail: never send unresolved raw code numbers into lexical/vector discovery
+            return ""
+        if nlu.extracted_codes:
+            rewritten = ClinicalNLUService._rewrite_query_with_resolutions(
+                " ".join(query.strip().split()),
+                nlu.extracted_codes,
+            )
+            return rewritten.strip()
+        return (nlu.normalized_query or query).strip()
+
+    async def _lookup_deterministic_codes(
+        self,
+        extracted_codes: Sequence[ExtractedCodeEntity],
+        *,
+        include_related: bool,
+        related_direction: RelationDirection,
+        include_shared_attributes: bool,
+        related_limit: int,
+        test_id: Optional[str],
+        warnings: List[str],
+    ) -> Dict[str, SearchHit]:
+        """Resolve exact deterministic hits for extracted clinical/DICOM codes concurrently."""
+        eligible = [ent for ent in extracted_codes if ent.is_schema_loaded is not False and ent.resolved is not False]
+        if not eligible:
+            return {}
+
+        async def _lookup_one(entity: ExtractedCodeEntity) -> Optional[SearchHit]:
+            if entity.vocabulary_id in {"DICOM_TAG", "DICOM_UID"}:
+                return await self.lookup_dicom(
+                    entity.code,
+                    include_related=include_related,
+                    related_limit=related_limit,
+                    test_id=test_id,
+                )
+            return await self.lookup_code(
+                entity.vocabulary_id,
+                entity.code,
+                include_related=include_related,
+                related_direction=related_direction,
+                include_shared_attributes=include_shared_attributes,
+                related_limit=related_limit,
+                test_id=test_id,
+            )
+
+        results = await asyncio.gather(*(_lookup_one(ent) for ent in eligible))
+        deterministic_by_id: Dict[str, SearchHit] = {}
+        for entity, hit in zip(eligible, results):
+            if hit is not None:
+                entity.resolved = True
+                entity.resolved_display = hit.coding.display
+                deterministic_by_id.setdefault(hit.id, hit)
+            else:
+                entity.resolved = False
+                label = entity.raw_span or f"{entity.vocabulary_id} {entity.code}"
+                msg = f"Code '{label}' was not found in the active dictionary database and was skipped."
+                if msg not in warnings:
+                    warnings.append(msg)
+        return deterministic_by_id
+
+    @staticmethod
     def _build_weighted_discovery_phrases(
         *,
         query: str,
@@ -1828,47 +1931,14 @@ class SearchService:
             )
         return phrases
 
-    async def _execute_multi_phrase_discovery(
-        self,
+    @staticmethod
+    def _aggregate_phrase_batches(
         *,
-        weighted_phrases: Sequence[Tuple[str, float, float, Tuple[MatchSource, ...]]],
+        phrase_batches: Sequence[Tuple[float, float, Tuple[MatchSource, ...], Sequence[SearchHit]]],
         deterministic_ids: Set[str],
         has_deterministic: bool,
-        entity_types: Sequence[SearchEntityType],
-        vocabularies: Optional[List[str]],
-        domains: Optional[List[str]],
-        valid_only: bool,
-        standard_only: bool,
-        rerank_with_embeddings: bool,
-        embedding_tag: str,
         limit: int,
-        test_id: Optional[str],
-        warnings: List[str],
     ) -> List[SearchHit]:
-        """Run Clinical + DICOM hybrid search across weighted phrases and aggregate with discounted probabilities."""
-        if not weighted_phrases:
-            return []
-
-        clinical_requested = SearchEntityType.CONCEPT in entity_types
-        dicom_labels = [et for et in entity_types if et in DICOM_ENTITY_TYPES]
-        if not clinical_requested and not dicom_labels:
-            return []
-
-        # Pre-batch phrase embeddings when running multiple phrases so we avoid N separate HTTP calls
-        phrase_vec_map: Dict[str, List[float]] = {}
-        candidate_vec_cache: Optional[Dict[str, List[float]]] = {} if rerank_with_embeddings else None
-        if rerank_with_embeddings and (len(weighted_phrases) > 1 or (clinical_requested and bool(dicom_labels))):
-            phrase_texts = [p[0] for p in weighted_phrases]
-            vecs = await self._safe_embed_texts(
-                phrase_texts,
-                embedding_tag=embedding_tag,
-                warnings=warnings,
-                task_type="RETRIEVAL_QUERY",
-            )
-            if vecs is not None and len(vecs) == len(phrase_texts):
-                phrase_vec_map = {txt: vec for txt, vec in zip(phrase_texts, vecs)}
-
-        per_phrase_limit = max(limit * 2, 15)
         best_hit_by_id: Dict[str, SearchHit] = {}
         max_weighted_by_id: Dict[str, float] = {}
         max_cap_by_id: Dict[str, float] = {}
@@ -1877,42 +1947,7 @@ class SearchService:
         best_lex_by_id: Dict[str, float] = {}
         best_vec_by_id: Dict[str, float] = {}
 
-        for phrase_text, weight, cap, extra_sources in weighted_phrases:
-            q_vec = phrase_vec_map.get(phrase_text)
-            phrase_results: List[SearchHit] = []
-
-            if clinical_requested:
-                c_hits = await self._search_clinical(
-                    query_text=phrase_text,
-                    vocabularies=vocabularies,
-                    domains=domains,
-                    valid_only=valid_only,
-                    standard_only=standard_only,
-                    rerank_with_embeddings=rerank_with_embeddings,
-                    embedding_tag=embedding_tag,
-                    limit=per_phrase_limit,
-                    test_id=test_id,
-                    warnings=warnings,
-                    precomputed_query_vec=q_vec,
-                    candidate_vec_cache=candidate_vec_cache,
-                )
-                phrase_results.extend(c_hits)
-
-            if dicom_labels:
-                d_hits = await self._search_dicom(
-                    query_text=phrase_text,
-                    entity_types=dicom_labels,
-                    valid_only=valid_only,
-                    rerank_with_embeddings=rerank_with_embeddings,
-                    embedding_tag=embedding_tag,
-                    limit=per_phrase_limit,
-                    test_id=test_id,
-                    warnings=warnings,
-                    precomputed_query_vec=q_vec,
-                    candidate_vec_cache=candidate_vec_cache,
-                )
-                phrase_results.extend(d_hits)
-
+        for weight, cap, extra_sources, phrase_results in phrase_batches:
             seen_in_this_phrase: Set[str] = set()
             for hit in phrase_results:
                 if hit.id in deterministic_ids:
@@ -1958,6 +1993,674 @@ class SearchService:
         aggregated.sort(key=lambda h: (-h.score, h.coding.display.lower()))
         return aggregated[:limit]
 
+    async def _execute_two_wave_discovery(
+        self,
+        *,
+        query: str,
+        nlu: NLUParseResult,
+        context_notes: Sequence[str],
+        should_expand: bool,
+        primary_phrase: str,
+        deterministic_by_id: Dict[str, SearchHit],
+        det_resolved_eagerly: bool,
+        include_related: bool,
+        related_direction: RelationDirection,
+        include_shared_attributes: bool,
+        related_limit: int,
+        entity_types: Sequence[SearchEntityType],
+        vocabularies: Optional[List[str]],
+        domains: Optional[List[str]],
+        valid_only: bool,
+        standard_only: bool,
+        rerank_with_embeddings: bool,
+        embedding_tag: str,
+        limit: int,
+        test_id: Optional[str],
+        warnings: List[str],
+    ) -> List[SearchHit]:
+        """Run Wave 1 (LLM + primary search/embed + exact lookups) then Wave 2 (synthesized phrases)."""
+        clinical_requested = SearchEntityType.CONCEPT in entity_types
+        dicom_labels = [et for et in entity_types if et in DICOM_ENTITY_TYPES]
+        if not clinical_requested and not dicom_labels:
+            if nlu.extracted_codes and not det_resolved_eagerly:
+                det_warnings: List[str] = []
+                det_res = await self._lookup_deterministic_codes(
+                    nlu.extracted_codes,
+                    include_related=include_related,
+                    related_direction=related_direction,
+                    include_shared_attributes=include_shared_attributes,
+                    related_limit=related_limit,
+                    test_id=test_id,
+                    warnings=det_warnings,
+                )
+                deterministic_by_id.update(det_res)
+                self._merge_warnings(warnings, det_warnings)
+            return []
+
+        per_phrase_limit = max(limit * 2, 15)
+        phrase_vec_map: Dict[str, List[float]] = {}
+        candidate_vec_cache: Dict[str, List[float]] = {}
+
+        llm_warnings: List[str] = []
+        det_warnings = []
+        q1_warnings: List[str] = []
+        d1_warnings: List[str] = []
+
+        async def _noop_phrases() -> List[str]:
+            return []
+
+        async def _noop_det() -> Dict[str, SearchHit]:
+            return {}
+
+        async def _noop_vecs() -> Optional[List[List[float]]]:
+            return None
+
+        async def _primary_retrieve_and_embed() -> Tuple[
+            Optional[Tuple[Dict[str, Dict[str, Any]], Dict[str, float], Dict[str, Set[MatchSource]], Dict[str, int]]],
+            Optional[Tuple[Dict[str, Dict[str, Any]], Dict[str, float], Dict[str, Set[MatchSource]]]],
+            bool,
+        ]:
+            if not primary_phrase:
+                return None, None, False
+
+            async def _fetch_primary_clinical() -> Optional[
+                Tuple[
+                    Dict[str, Dict[str, Any]],
+                    Dict[str, float],
+                    Dict[str, Set[MatchSource]],
+                    Dict[str, int],
+                    Dict[str, List[str]],
+                ]
+            ]:
+                if not clinical_requested:
+                    return None
+                res = await self._retrieve_clinical_candidates(
+                    query_text=primary_phrase,
+                    vocabularies=vocabularies,
+                    domains=domains,
+                    valid_only=valid_only,
+                    standard_only=standard_only,
+                    limit=per_phrase_limit,
+                    test_id=test_id,
+                )
+                if res is None:
+                    return None
+                cands, lex, srcs, conv = res
+                attrs_by_id: Dict[str, List[str]] = {}
+                if rerank_with_embeddings and cands:
+                    attrs_by_id = await self._hydrate_clinical_attrs(list(cands.keys()), test_id=test_id)
+                return cands, lex, srcs, conv, attrs_by_id
+
+            async def _fetch_primary_dicom() -> Optional[
+                Tuple[Dict[str, Dict[str, Any]], Dict[str, float], Dict[str, Set[MatchSource]]]
+            ]:
+                if not dicom_labels:
+                    return None
+                return await self._retrieve_dicom_candidates(
+                    query_text=primary_phrase,
+                    entity_types=dicom_labels,
+                    valid_only=valid_only,
+                    rerank_with_embeddings=rerank_with_embeddings,
+                    limit=per_phrase_limit,
+                    test_id=test_id,
+                )
+
+            c_bundle, d_bundle = await asyncio.gather(_fetch_primary_clinical(), _fetch_primary_dicom())
+            c_res = (c_bundle[0], c_bundle[1], c_bundle[2], c_bundle[3]) if c_bundle is not None else None
+            docs_ok = False
+            if rerank_with_embeddings:
+                doc_ids: List[str] = []
+                doc_texts: List[str] = []
+                if c_bundle is not None:
+                    cands, _, _, _, attrs_by_id = c_bundle
+                    for cid, row in cands.items():
+                        doc_ids.append(cid)
+                        doc_texts.append(_build_candidate_embedding_text(row, attrs_by_id.get(cid, [])))
+                if d_bundle is not None:
+                    d_cands, _, _ = d_bundle
+                    for nid, row in d_cands.items():
+                        if nid not in candidate_vec_cache and nid not in doc_ids:
+                            doc_ids.append(nid)
+                            doc_texts.append(_build_dicom_candidate_embedding_text(row))
+                if doc_texts:
+                    doc_vecs = await self._safe_embed_texts(
+                        doc_texts,
+                        embedding_tag=embedding_tag,
+                        warnings=d1_warnings,
+                        task_type="RETRIEVAL_DOCUMENT",
+                    )
+                    if doc_vecs is not None and len(doc_vecs) == len(doc_ids):
+                        for cid, cvec in zip(doc_ids, doc_vecs):
+                            candidate_vec_cache[cid] = cvec
+                        docs_ok = True
+                else:
+                    docs_ok = True
+            return c_res, d_bundle, docs_ok
+
+        llm_coro = (
+            self.nlu_service.expand_phrases_async(
+                seed_query=primary_phrase,
+                raw_query=nlu.raw_query or query,
+                normalized_query=nlu.normalized_query or query,
+                context_notes=context_notes,
+                max_phrases=self.settings.NLU_MAX_ALTERNATE_PHRASES,
+                warnings=llm_warnings,
+            )
+            if should_expand and primary_phrase and isinstance(self.nlu_service, ClinicalNLUService)
+            else _noop_phrases()
+        )
+        det_coro = (
+            self._lookup_deterministic_codes(
+                nlu.extracted_codes,
+                include_related=include_related,
+                related_direction=related_direction,
+                include_shared_attributes=include_shared_attributes,
+                related_limit=related_limit,
+                test_id=test_id,
+                warnings=det_warnings,
+            )
+            if nlu.extracted_codes and not det_resolved_eagerly
+            else _noop_det()
+        )
+        q1_coro = (
+            self._safe_embed_texts(
+                [primary_phrase],
+                embedding_tag=embedding_tag,
+                warnings=q1_warnings,
+                task_type="RETRIEVAL_QUERY",
+            )
+            if rerank_with_embeddings and primary_phrase
+            else _noop_vecs()
+        )
+
+        llm_phrases, det_res, q1_vecs, (w1_clinical, w1_dicom, w1_docs_ok) = await asyncio.gather(
+            llm_coro,
+            det_coro,
+            q1_coro,
+            _primary_retrieve_and_embed(),
+        )
+
+        self._merge_warnings(warnings, llm_warnings)
+        self._merge_warnings(warnings, det_warnings)
+        self._merge_warnings(warnings, q1_warnings)
+        self._merge_warnings(warnings, d1_warnings)
+
+        if det_res:
+            deterministic_by_id.update(det_res)
+        if should_expand and primary_phrase:
+            nlu.synthesized_phrases = llm_phrases
+        if primary_phrase and q1_vecs is not None and len(q1_vecs) == 1:
+            phrase_vec_map[primary_phrase] = q1_vecs[0]
+
+        seen_lower: Set[str] = {primary_phrase.lower()} if primary_phrase else set()
+        synth_phrases: List[str] = []
+        for alt in nlu.synthesized_phrases:
+            clean_alt = " ".join(alt.strip().split())
+            if not clean_alt or clean_alt.lower() in seen_lower:
+                continue
+            seen_lower.add(clean_alt.lower())
+            synth_phrases.append(clean_alt)
+
+        w2_clinical_list: List[Optional[_ClinicalPhraseResult]] = []
+        w2_dicom_list: List[Optional[_DicomPhraseResult]] = []
+        w2_docs_ok = False
+
+        if synth_phrases:
+            q2_warnings: List[str] = []
+            d2_warnings: List[str] = []
+
+            async def _fetch_w2_phrase(phrase: str) -> _PhraseBundle:
+                c_task = (
+                    self._retrieve_clinical_candidates(
+                        query_text=phrase,
+                        vocabularies=vocabularies,
+                        domains=domains,
+                        valid_only=valid_only,
+                        standard_only=standard_only,
+                        limit=per_phrase_limit,
+                        test_id=test_id,
+                    )
+                    if clinical_requested
+                    else None
+                )
+                d_task = (
+                    self._retrieve_dicom_candidates(
+                        query_text=phrase,
+                        entity_types=dicom_labels,
+                        valid_only=valid_only,
+                        rerank_with_embeddings=rerank_with_embeddings,
+                        limit=per_phrase_limit,
+                        test_id=test_id,
+                    )
+                    if dicom_labels
+                    else None
+                )
+                if c_task is not None and d_task is not None:
+                    return await asyncio.gather(c_task, d_task)
+                if c_task is not None:
+                    return (await c_task, None)
+                if d_task is not None:
+                    return (None, await d_task)
+                return (None, None)
+
+            q2_coro = (
+                self._safe_embed_texts(
+                    synth_phrases,
+                    embedding_tag=embedding_tag,
+                    warnings=q2_warnings,
+                    task_type="RETRIEVAL_QUERY",
+                )
+                if rerank_with_embeddings
+                else _noop_vecs()
+            )
+
+            async def _fetch_all_w2_phrases() -> List[_PhraseBundle]:
+                return list(await asyncio.gather(*(_fetch_w2_phrase(p) for p in synth_phrases)))
+
+            q2_vecs, w2_phrase_bundles = await asyncio.gather(q2_coro, _fetch_all_w2_phrases())
+            self._merge_warnings(warnings, q2_warnings)
+
+            if q2_vecs is not None and len(q2_vecs) == len(synth_phrases):
+                for p_txt, p_vec in zip(synth_phrases, q2_vecs):
+                    phrase_vec_map[p_txt] = p_vec
+
+            w2_clinical_list = [bundle[0] for bundle in w2_phrase_bundles]
+            w2_dicom_list = [bundle[1] for bundle in w2_phrase_bundles]
+
+            if rerank_with_embeddings:
+                new_clinical_rows: Dict[str, Dict[str, Any]] = {}
+                new_dicom_rows: Dict[str, Dict[str, Any]] = {}
+                for c_res in w2_clinical_list:
+                    if c_res is None:
+                        continue
+                    for cid, row in c_res[0].items():
+                        if cid not in candidate_vec_cache and cid not in new_clinical_rows:
+                            new_clinical_rows[cid] = row
+                for d_res in w2_dicom_list:
+                    if d_res is None:
+                        continue
+                    for nid, row in d_res[0].items():
+                        if nid not in candidate_vec_cache and nid not in new_dicom_rows:
+                            new_dicom_rows[nid] = row
+
+                if new_clinical_rows or new_dicom_rows:
+                    new_attrs = (
+                        await self._hydrate_clinical_attrs(list(new_clinical_rows.keys()), test_id=test_id)
+                        if new_clinical_rows
+                        else {}
+                    )
+                    delta_ids: List[str] = []
+                    delta_texts: List[str] = []
+                    for cid, row in new_clinical_rows.items():
+                        delta_ids.append(cid)
+                        delta_texts.append(_build_candidate_embedding_text(row, new_attrs.get(cid, [])))
+                    for nid, row in new_dicom_rows.items():
+                        delta_ids.append(nid)
+                        delta_texts.append(_build_dicom_candidate_embedding_text(row))
+
+                    delta_vecs = await self._safe_embed_texts(
+                        delta_texts,
+                        embedding_tag=embedding_tag,
+                        warnings=d2_warnings,
+                        task_type="RETRIEVAL_DOCUMENT",
+                    )
+                    self._merge_warnings(warnings, d2_warnings)
+                    if delta_vecs is not None and len(delta_vecs) == len(delta_ids):
+                        for cid, cvec in zip(delta_ids, delta_vecs):
+                            candidate_vec_cache[cid] = cvec
+                        w2_docs_ok = True
+                else:
+                    w2_docs_ok = True
+
+        deterministic_ids = set(deterministic_by_id.keys())
+        has_deterministic = bool(deterministic_by_id)
+        phrase_batches: List[Tuple[float, float, Tuple[MatchSource, ...], Sequence[SearchHit]]] = []
+
+        if primary_phrase and (w1_clinical is not None or w1_dicom is not None):
+            p_hits: List[SearchHit] = []
+            p_vec = phrase_vec_map.get(primary_phrase)
+            p_vec_ok = rerank_with_embeddings and w1_docs_ok and p_vec is not None
+            if w1_clinical is not None:
+                p_hits.extend(
+                    self._score_clinical_candidates(
+                        *w1_clinical,
+                        query_vec=p_vec,
+                        candidate_vec_cache=candidate_vec_cache,
+                        vectors_allowed=p_vec_ok,
+                        limit=per_phrase_limit,
+                    )
+                )
+            if w1_dicom is not None:
+                p_hits.extend(
+                    self._score_dicom_candidates(
+                        primary_phrase,
+                        *w1_dicom,
+                        query_vec=p_vec,
+                        candidate_vec_cache=candidate_vec_cache,
+                        vectors_allowed=p_vec_ok,
+                        limit=per_phrase_limit,
+                    )
+                )
+            t2_weight = _REWRITTEN_DISCOUNT_WITH_EXACT if has_deterministic else 1.0
+            t2_cap = _REWRITTEN_CAP_WITH_EXACT if has_deterministic else 1.0
+            phrase_batches.append((t2_weight, t2_cap, (), p_hits))
+
+        for phrase, c_res, d_res in zip(synth_phrases, w2_clinical_list, w2_dicom_list):
+            if c_res is None and d_res is None:
+                continue
+            s_hits: List[SearchHit] = []
+            s_vec = phrase_vec_map.get(phrase)
+            s_vec_ok = rerank_with_embeddings and w2_docs_ok and s_vec is not None
+            if c_res is not None:
+                s_hits.extend(
+                    self._score_clinical_candidates(
+                        *c_res,
+                        query_vec=s_vec,
+                        candidate_vec_cache=candidate_vec_cache,
+                        vectors_allowed=s_vec_ok,
+                        limit=per_phrase_limit,
+                    )
+                )
+            if d_res is not None:
+                s_hits.extend(
+                    self._score_dicom_candidates(
+                        phrase,
+                        *d_res,
+                        query_vec=s_vec,
+                        candidate_vec_cache=candidate_vec_cache,
+                        vectors_allowed=s_vec_ok,
+                        limit=per_phrase_limit,
+                    )
+                )
+            phrase_batches.append(
+                (_SYNTHESIZED_PHRASE_DISCOUNT, _SYNTHESIZED_PHRASE_CAP, (MatchSource.LLM_EXPANSION,), s_hits)
+            )
+
+        if not phrase_batches:
+            return []
+        return self._aggregate_phrase_batches(
+            phrase_batches=phrase_batches,
+            deterministic_ids=deterministic_ids,
+            has_deterministic=has_deterministic,
+            limit=limit,
+        )
+
+    async def _execute_multi_phrase_discovery(
+        self,
+        *,
+        weighted_phrases: Sequence[Tuple[str, float, float, Tuple[MatchSource, ...]]],
+        deterministic_ids: Set[str],
+        has_deterministic: bool,
+        entity_types: Sequence[SearchEntityType],
+        vocabularies: Optional[List[str]],
+        domains: Optional[List[str]],
+        valid_only: bool,
+        standard_only: bool,
+        rerank_with_embeddings: bool,
+        embedding_tag: str,
+        limit: int,
+        test_id: Optional[str],
+        warnings: List[str],
+    ) -> List[SearchHit]:
+        """Run Clinical + DICOM hybrid search concurrently across weighted phrases and aggregate."""
+        if not weighted_phrases:
+            return []
+
+        clinical_requested = SearchEntityType.CONCEPT in entity_types
+        dicom_labels = [et for et in entity_types if et in DICOM_ENTITY_TYPES]
+        if not clinical_requested and not dicom_labels:
+            return []
+
+        per_phrase_limit = max(limit * 2, 15)
+        phrase_texts = [p[0] for p in weighted_phrases]
+        phrase_vec_map: Dict[str, List[float]] = {}
+        candidate_vec_cache: Dict[str, List[float]] = {}
+
+        async def _fetch_phrase(phrase_text: str) -> _PhraseBundle:
+            c_coro = (
+                self._retrieve_clinical_candidates(
+                    query_text=phrase_text,
+                    vocabularies=vocabularies,
+                    domains=domains,
+                    valid_only=valid_only,
+                    standard_only=standard_only,
+                    limit=per_phrase_limit,
+                    test_id=test_id,
+                )
+                if clinical_requested
+                else None
+            )
+            d_coro = (
+                self._retrieve_dicom_candidates(
+                    query_text=phrase_text,
+                    entity_types=dicom_labels,
+                    valid_only=valid_only,
+                    rerank_with_embeddings=rerank_with_embeddings,
+                    limit=per_phrase_limit,
+                    test_id=test_id,
+                )
+                if dicom_labels
+                else None
+            )
+            if c_coro is not None and d_coro is not None:
+                return await asyncio.gather(c_coro, d_coro)
+            if c_coro is not None:
+                return (await c_coro, None)
+            if d_coro is not None:
+                return (None, await d_coro)
+            return (None, None)
+
+        async def _noop_vecs() -> Optional[List[List[float]]]:
+            return None
+
+        q_coro = (
+            self._safe_embed_texts(
+                phrase_texts,
+                embedding_tag=embedding_tag,
+                warnings=warnings,
+                task_type="RETRIEVAL_QUERY",
+            )
+            if rerank_with_embeddings
+            else _noop_vecs()
+        )
+
+        async def _fetch_all_phrases() -> List[_PhraseBundle]:
+            return list(await asyncio.gather(*(_fetch_phrase(pt) for pt in phrase_texts)))
+
+        q_vecs, phrase_bundles = await asyncio.gather(q_coro, _fetch_all_phrases())
+
+        if q_vecs is not None and len(q_vecs) == len(phrase_texts):
+            phrase_vec_map = {txt: vec for txt, vec in zip(phrase_texts, q_vecs)}
+
+        docs_ok = False
+        if rerank_with_embeddings:
+            clinical_rows: Dict[str, Dict[str, Any]] = {}
+            dicom_rows: Dict[str, Dict[str, Any]] = {}
+            for c_res, d_res in phrase_bundles:
+                if c_res is not None:
+                    for cid, row in c_res[0].items():
+                        clinical_rows.setdefault(cid, row)
+                if d_res is not None:
+                    for nid, row in d_res[0].items():
+                        dicom_rows.setdefault(nid, row)
+            if clinical_rows or dicom_rows:
+                attrs_by_id = (
+                    await self._hydrate_clinical_attrs(list(clinical_rows.keys()), test_id=test_id)
+                    if clinical_rows
+                    else {}
+                )
+                doc_ids: List[str] = []
+                doc_texts: List[str] = []
+                for cid, row in clinical_rows.items():
+                    doc_ids.append(cid)
+                    doc_texts.append(_build_candidate_embedding_text(row, attrs_by_id.get(cid, [])))
+                for nid, row in dicom_rows.items():
+                    if nid not in clinical_rows:
+                        doc_ids.append(nid)
+                        doc_texts.append(_build_dicom_candidate_embedding_text(row))
+                doc_vecs = await self._safe_embed_texts(
+                    doc_texts,
+                    embedding_tag=embedding_tag,
+                    warnings=warnings,
+                    task_type="RETRIEVAL_DOCUMENT",
+                )
+                if doc_vecs is not None and len(doc_vecs) == len(doc_ids):
+                    for cid, vec in zip(doc_ids, doc_vecs):
+                        candidate_vec_cache[cid] = vec
+                    docs_ok = True
+            else:
+                docs_ok = True
+
+        phrase_batches: List[Tuple[float, float, Tuple[MatchSource, ...], Sequence[SearchHit]]] = []
+        for (phrase_text, weight, cap, extra_sources), (c_res, d_res) in zip(weighted_phrases, phrase_bundles):
+            q_vec = phrase_vec_map.get(phrase_text)
+            vectors_ok = rerank_with_embeddings and docs_ok and q_vec is not None
+            p_hits: List[SearchHit] = []
+            if c_res is not None:
+                p_hits.extend(
+                    self._score_clinical_candidates(
+                        *c_res,
+                        query_vec=q_vec,
+                        candidate_vec_cache=candidate_vec_cache,
+                        vectors_allowed=vectors_ok,
+                        limit=per_phrase_limit,
+                    )
+                )
+            if d_res is not None:
+                p_hits.extend(
+                    self._score_dicom_candidates(
+                        phrase_text,
+                        *d_res,
+                        query_vec=q_vec,
+                        candidate_vec_cache=candidate_vec_cache,
+                        vectors_allowed=vectors_ok,
+                        limit=per_phrase_limit,
+                    )
+                )
+            phrase_batches.append((weight, cap, extra_sources, p_hits))
+
+        return self._aggregate_phrase_batches(
+            phrase_batches=phrase_batches,
+            deterministic_ids=deterministic_ids,
+            has_deterministic=has_deterministic,
+            limit=limit,
+        )
+
+    async def _handle_single_code_intent_entity(
+        self,
+        entity: ExtractedCodeEntity,
+        *,
+        nlu: NLUParseResult,
+        include_related: bool,
+        related_direction: RelationDirection,
+        related_limit: int,
+        include_shared_attributes: bool,
+        valid_only: bool,
+        rerank_with_embeddings: bool,
+        embedding_tag: str,
+        limit: int,
+        test_id: Optional[str],
+        warnings: List[str],
+    ) -> List[SearchHit]:
+        if entity.vocabulary_id in {"DICOM_TAG", "DICOM_UID"}:
+            want_related = include_related or nlu.intent == NLUIntent.RELATED_LOOKUP
+            hit = await self.lookup_dicom(
+                entity.code,
+                include_related=want_related,
+                related_limit=related_limit,
+                test_id=test_id,
+            )
+            return [hit] if hit is not None else []
+
+        if nlu.intent == NLUIntent.EXACT_LOOKUP:
+            hit = await self.lookup_code(
+                entity.vocabulary_id,
+                entity.code,
+                include_related=include_related,
+                related_direction=related_direction,
+                include_shared_attributes=include_shared_attributes,
+                related_limit=related_limit,
+                test_id=test_id,
+            )
+            return [hit] if hit is not None else []
+
+        if nlu.intent == NLUIntent.RELATED_LOOKUP:
+            seed = await self.lookup_code(
+                entity.vocabulary_id,
+                entity.code,
+                resolve_deprecated=False,
+                include_related=False,
+                test_id=test_id,
+            )
+            if seed is None:
+                return []
+            resolved_vocab = str(seed.properties.get("vocabulary") or entity.vocabulary_id)
+            related = await self.find_related_concepts(
+                resolved_vocab,
+                seed.coding.code,
+                direction=related_direction,
+                include_shared_attributes=include_shared_attributes,
+                valid_only=valid_only,
+                limit=max(related_limit, limit),
+                test_id=test_id,
+            )
+            if nlu.modifier_text and related and rerank_with_embeddings:
+                related = await self._rerank_related_with_embeddings(
+                    modifier_text=nlu.modifier_text,
+                    related=related,
+                    embedding_tag=embedding_tag,
+                    warnings=warnings,
+                )
+            seed.related = related[:related_limit]
+            return [seed]
+
+        if nlu.intent == NLUIntent.CROSSWALK:
+            seed = await self.lookup_code(
+                entity.vocabulary_id,
+                entity.code,
+                resolve_deprecated=False,
+                include_related=False,
+                test_id=test_id,
+            )
+            if seed is None:
+                return []
+            resolved_vocab = str(seed.properties.get("vocabulary") or entity.vocabulary_id)
+            mapped = await self.crosswalk(
+                resolved_vocab,
+                seed.coding.code,
+                target_vocabularies=nlu.target_vocabularies or None,
+                limit=max(related_limit, limit),
+                test_id=test_id,
+            )
+            seed.related = mapped[:related_limit]
+            return [seed]
+
+        if nlu.intent == NLUIntent.EXPAND_SUBTYPES:
+            seed = await self.lookup_code(
+                entity.vocabulary_id,
+                entity.code,
+                resolve_deprecated=False,
+                include_related=False,
+                test_id=test_id,
+            )
+            resolved_vocab = (
+                str(seed.properties.get("vocabulary") or entity.vocabulary_id)
+                if seed is not None
+                else entity.vocabulary_id
+            )
+            resolved_code = seed.coding.code if seed is not None else entity.code
+            descendants = await self.expand_descendants(
+                resolved_vocab,
+                resolved_code,
+                max_depth=2,
+                valid_only=valid_only,
+                limit=max(limit - (1 if seed is not None else 0), 1),
+                test_id=test_id,
+            )
+            return ([seed] if seed is not None else []) + descendants
+
+        return []
+
     async def _handle_code_intent(
         self,
         *,
@@ -1973,109 +2676,53 @@ class SearchService:
         test_id: Optional[str],
         warnings: List[str],
     ) -> List[SearchHit]:
-        hits: List[SearchHit] = []
-        for entity in nlu.extracted_codes:
-            if entity.is_schema_loaded is False:
-                continue
-            if entity.vocabulary_id in {"DICOM_TAG", "DICOM_UID"}:
-                want_related = include_related or nlu.intent == NLUIntent.RELATED_LOOKUP
-                hit = await self.lookup_dicom(
-                    entity.code,
-                    include_related=want_related,
-                    related_limit=related_limit,
-                    test_id=test_id,
-                )
-                if hit is not None:
-                    hits.append(hit)
-                continue
+        eligible = [ent for ent in nlu.extracted_codes if ent.is_schema_loaded is not False]
+        if not eligible:
+            return []
 
-            if nlu.intent == NLUIntent.EXACT_LOOKUP:
-                hit = await self.lookup_code(
-                    entity.vocabulary_id,
-                    entity.code,
+        if len(eligible) == 1:
+            entity_hits = await self._handle_single_code_intent_entity(
+                eligible[0],
+                nlu=nlu,
+                include_related=include_related,
+                related_direction=related_direction,
+                related_limit=related_limit,
+                include_shared_attributes=include_shared_attributes,
+                valid_only=valid_only,
+                rerank_with_embeddings=rerank_with_embeddings,
+                embedding_tag=embedding_tag,
+                limit=limit,
+                test_id=test_id,
+                warnings=warnings,
+            )
+            return entity_hits[:limit]
+
+        per_entity_warnings: List[List[str]] = [[] for _ in eligible]
+        batches = await asyncio.gather(
+            *(
+                self._handle_single_code_intent_entity(
+                    entity,
+                    nlu=nlu,
                     include_related=include_related,
                     related_direction=related_direction,
-                    include_shared_attributes=include_shared_attributes,
                     related_limit=related_limit,
-                    test_id=test_id,
-                )
-                if hit is not None:
-                    hits.append(hit)
-            elif nlu.intent == NLUIntent.RELATED_LOOKUP:
-                seed = await self.lookup_code(
-                    entity.vocabulary_id,
-                    entity.code,
-                    resolve_deprecated=False,
-                    include_related=False,
-                    test_id=test_id,
-                )
-                if seed is None:
-                    continue
-                resolved_vocab = str(seed.properties.get("vocabulary") or entity.vocabulary_id)
-                related = await self.find_related_concepts(
-                    resolved_vocab,
-                    seed.coding.code,
-                    direction=related_direction,
                     include_shared_attributes=include_shared_attributes,
                     valid_only=valid_only,
-                    limit=max(related_limit, limit),
+                    rerank_with_embeddings=rerank_with_embeddings,
+                    embedding_tag=embedding_tag,
+                    limit=limit,
                     test_id=test_id,
+                    warnings=local_warnings,
                 )
-                if nlu.modifier_text and related and rerank_with_embeddings:
-                    related = await self._rerank_related_with_embeddings(
-                        modifier_text=nlu.modifier_text,
-                        related=related,
-                        embedding_tag=embedding_tag,
-                        warnings=warnings,
-                    )
-                seed.related = related[:related_limit]
-                hits.append(seed)
-            elif nlu.intent == NLUIntent.CROSSWALK:
-                seed = await self.lookup_code(
-                    entity.vocabulary_id,
-                    entity.code,
-                    resolve_deprecated=False,
-                    include_related=False,
-                    test_id=test_id,
-                )
-                if seed is None:
-                    continue
-                resolved_vocab = str(seed.properties.get("vocabulary") or entity.vocabulary_id)
-                mapped = await self.crosswalk(
-                    resolved_vocab,
-                    seed.coding.code,
-                    target_vocabularies=nlu.target_vocabularies or None,
-                    limit=max(related_limit, limit),
-                    test_id=test_id,
-                )
-                seed.related = mapped[:related_limit]
-                hits.append(seed)
-            elif nlu.intent == NLUIntent.EXPAND_SUBTYPES:
-                seed = await self.lookup_code(
-                    entity.vocabulary_id,
-                    entity.code,
-                    resolve_deprecated=False,
-                    include_related=False,
-                    test_id=test_id,
-                )
-                resolved_vocab = (
-                    str(seed.properties.get("vocabulary") or entity.vocabulary_id)
-                    if seed is not None
-                    else entity.vocabulary_id
-                )
-                resolved_code = seed.coding.code if seed is not None else entity.code
-                if seed is not None:
-                    hits.append(seed)
-                descendants = await self.expand_descendants(
-                    resolved_vocab,
-                    resolved_code,
-                    max_depth=2,
-                    valid_only=valid_only,
-                    limit=max(limit - len(hits), 1),
-                    test_id=test_id,
-                )
-                hits.extend(descendants)
+                for entity, local_warnings in zip(eligible, per_entity_warnings)
+            )
+        )
+        for local_warnings in per_entity_warnings:
+            self._merge_warnings(warnings, local_warnings)
 
+        hits: List[SearchHit] = []
+        for batch in batches:
+            hits.extend(batch)
         return hits[:limit]
 
     async def _rerank_candidates_in_memory(
@@ -2167,7 +2814,7 @@ class SearchService:
 
         return vector_scores
 
-    async def _search_clinical(
+    async def _retrieve_clinical_candidates(
         self,
         *,
         query_text: str,
@@ -2175,17 +2822,12 @@ class SearchService:
         domains: Optional[List[str]],
         valid_only: bool,
         standard_only: bool,
-        rerank_with_embeddings: bool,
-        embedding_tag: str,
         limit: int,
         test_id: Optional[str],
-        warnings: List[str],
-        precomputed_query_vec: Optional[List[float]] = None,
-        candidate_vec_cache: Optional[Dict[str, List[float]]] = None,
-    ) -> List[SearchHit]:
+    ) -> Optional[Tuple[Dict[str, Dict[str, Any]], Dict[str, float], Dict[str, Set[MatchSource]], Dict[str, int]]]:
         lucene_query = build_lucene_query(query_text)
         if not lucene_query:
-            return []
+            return None
 
         candidate_limit = max(limit * 5, 40)
         index_limit = _compute_fulltext_index_limit(
@@ -2193,7 +2835,7 @@ class SearchService:
             has_filters=bool(vocabularies or domains or standard_only),
             test_id=test_id,
         )
-        lexical_rows = await self.client.execute_query(
+        lexical_rows = await self._execute_read(
             _CONCEPT_FULLTEXT_CYPHER,
             {
                 "lucene_query": lucene_query,
@@ -2207,7 +2849,7 @@ class SearchService:
             },
         )
         if not lexical_rows:
-            return []
+            return None
 
         # Collect candidates and boost canonical 1-hop [:IS_A] parents of top Lucene hits
         candidates: Dict[str, Dict[str, Any]] = {}
@@ -2215,7 +2857,6 @@ class SearchService:
         sources: Dict[str, Set[MatchSource]] = {}
         convergence_counts: Dict[str, int] = {}
 
-        max_lex = max(float(r.get("lexical_score") or 0.0) for r in lexical_rows) or 1.0
         for row in lexical_rows:
             cid = str(row["id"])
             candidates[cid] = row
@@ -2224,7 +2865,7 @@ class SearchService:
             convergence_counts[cid] = 0
 
         top_seed_ids = [str(r["id"]) for r in lexical_rows[:15]]
-        parent_rows = await self.client.execute_query(
+        parent_rows = await self._execute_read(
             _CONCEPT_PARENT_CONVERGENCE_CYPHER,
             {
                 "seed_ids": top_seed_ids,
@@ -2247,6 +2888,99 @@ class SearchService:
                 sources[pid].add(MatchSource.IS_A_PARENT)
             convergence_counts[pid] = max(convergence_counts.get(pid, 0), conv)
 
+        return candidates, lexical_scores, sources, convergence_counts
+
+    async def _hydrate_clinical_attrs(
+        self,
+        concept_ids: Sequence[str],
+        *,
+        test_id: Optional[str],
+    ) -> Dict[str, List[str]]:
+        if not concept_ids:
+            return {}
+        attr_rows = await self._execute_read(
+            _HYDRATE_CONCEPT_ATTRS_CYPHER,
+            {"concept_ids": list(concept_ids), "test_id": test_id},
+        )
+        return {str(r["id"]): [a for a in (r.get("attrs") or []) if a] for r in attr_rows}
+
+    @staticmethod
+    def _score_clinical_candidates(
+        candidates: Dict[str, Dict[str, Any]],
+        lexical_scores: Dict[str, float],
+        sources: Dict[str, Set[MatchSource]],
+        convergence_counts: Dict[str, int],
+        *,
+        query_vec: Optional[List[float]],
+        candidate_vec_cache: Optional[Dict[str, List[float]]],
+        vectors_allowed: bool,
+        limit: int,
+    ) -> List[SearchHit]:
+        max_lex = max(lexical_scores.values(), default=1.0) or 1.0
+        hits: List[SearchHit] = []
+        for cid, row in candidates.items():
+            raw_lex = lexical_scores.get(cid, 0.0)
+            norm_lex = (raw_lex / max_lex) if max_lex > 0 else 0.0
+            conv_boost = min(convergence_counts.get(cid, 0) / 3.0, 1.0)
+            std_boost = 0.03 if row.get("standard_concept") == "S" else 0.0
+            vec_score: Optional[float] = None
+            if (
+                vectors_allowed
+                and query_vec is not None
+                and candidate_vec_cache is not None
+                and cid in candidate_vec_cache
+            ):
+                vec_score = cosine_similarity(query_vec, candidate_vec_cache[cid])
+
+            row_sources = set(sources[cid])
+            if vec_score is not None:
+                row_sources.add(MatchSource.HYBRID)
+                final_score = 0.62 * max(0.0, vec_score) + 0.25 * norm_lex + 0.10 * conv_boost + std_boost
+            else:
+                final_score = 0.72 * norm_lex + 0.25 * conv_boost + std_boost
+
+            hits.append(
+                _build_concept_hit(
+                    row,
+                    score=round(final_score, 4),
+                    match_sources=sorted(row_sources, key=lambda s: s.value),
+                    lexical_score=raw_lex if raw_lex > 0 else None,
+                    vector_score=vec_score,
+                )
+            )
+
+        hits.sort(key=lambda h: (-h.score, h.coding.display.lower()))
+        return hits[:limit]
+
+    async def _search_clinical(
+        self,
+        *,
+        query_text: str,
+        vocabularies: Optional[List[str]],
+        domains: Optional[List[str]],
+        valid_only: bool,
+        standard_only: bool,
+        rerank_with_embeddings: bool,
+        embedding_tag: str,
+        limit: int,
+        test_id: Optional[str],
+        warnings: List[str],
+        precomputed_query_vec: Optional[List[float]] = None,
+        candidate_vec_cache: Optional[Dict[str, List[float]]] = None,
+    ) -> List[SearchHit]:
+        retrieved = await self._retrieve_clinical_candidates(
+            query_text=query_text,
+            vocabularies=vocabularies,
+            domains=domains,
+            valid_only=valid_only,
+            standard_only=standard_only,
+            limit=limit,
+            test_id=test_id,
+        )
+        if retrieved is None:
+            return []
+        candidates, lexical_scores, sources, convergence_counts = retrieved
+
         # Optionally rerank candidate pool on-the-fly with embedding-v1
         vector_scores: Dict[str, float] = {}
         if rerank_with_embeddings and candidates:
@@ -2256,13 +2990,7 @@ class SearchService:
                 if candidate_vec_cache is not None
                 else candidate_ids
             )
-            attrs_by_id: Dict[str, List[str]] = {}
-            if missing_ids:
-                attr_rows = await self.client.execute_query(
-                    _HYDRATE_CONCEPT_ATTRS_CYPHER,
-                    {"concept_ids": missing_ids, "test_id": test_id},
-                )
-                attrs_by_id = {str(r["id"]): [a for a in (r.get("attrs") or []) if a] for r in attr_rows}
+            attrs_by_id = await self._hydrate_clinical_attrs(missing_ids, test_id=test_id) if missing_ids else {}
 
             vector_scores = await self._rerank_candidates_in_memory(
                 query_text=query_text,
@@ -2277,6 +3005,7 @@ class SearchService:
                 sources[cid].add(MatchSource.HYBRID)
 
         # Compute final fused scores
+        max_lex = max(lexical_scores.values(), default=1.0) or 1.0
         hits: List[SearchHit] = []
         for cid, row in candidates.items():
             raw_lex = lexical_scores.get(cid, 0.0)
@@ -2303,6 +3032,143 @@ class SearchService:
         hits.sort(key=lambda h: (-h.score, h.coding.display.lower()))
         return hits[:limit]
 
+    async def _retrieve_dicom_candidates(
+        self,
+        *,
+        query_text: str,
+        entity_types: Sequence[SearchEntityType],
+        valid_only: bool,
+        rerank_with_embeddings: bool,
+        limit: int,
+        test_id: Optional[str],
+    ) -> Optional[Tuple[Dict[str, Dict[str, Any]], Dict[str, float], Dict[str, Set[MatchSource]]]]:
+        lucene_query = build_lucene_query(query_text)
+        if not lucene_query:
+            return None
+
+        labels = [et.value for et in entity_types]
+        fetch_limit = max(limit * 4, 30) if rerank_with_embeddings else max(limit * 3, 25)
+
+        candidates: Dict[str, Dict[str, Any]] = {}
+        lex_scores: Dict[str, float] = {}
+        sources: Dict[str, Set[MatchSource]] = {}
+
+        # 1) Concurrent lexical retrieval over DICOM Element + Structural full-text indexes
+        elem_coro = None
+        if SearchEntityType.DICOM_ELEMENT in entity_types:
+            elem_index_limit = _compute_fulltext_index_limit(
+                fetch_limit,
+                test_id=test_id,
+            )
+            elem_coro = self._execute_read(
+                _DICOM_ELEMENT_FULLTEXT_CYPHER,
+                {
+                    "lucene_query": lucene_query,
+                    "index_limit": elem_index_limit,
+                    "valid_only": valid_only,
+                    "limit": fetch_limit,
+                    "test_id": test_id,
+                },
+            )
+
+        struct_coro = None
+        struct_labels = [lbl for lbl in labels if lbl in _DICOM_STRUCTURAL_LABELS]
+        if struct_labels:
+            struct_index_limit = _compute_fulltext_index_limit(
+                fetch_limit,
+                has_filters=len(struct_labels) < len(_DICOM_STRUCTURAL_LABELS),
+                test_id=test_id,
+            )
+            struct_coro = self._execute_read(
+                _DICOM_STRUCTURE_FULLTEXT_CYPHER,
+                {
+                    "lucene_query": lucene_query,
+                    "index_limit": struct_index_limit,
+                    "labels": struct_labels,
+                    "limit": fetch_limit,
+                    "test_id": test_id,
+                },
+            )
+
+        if elem_coro is not None and struct_coro is not None:
+            elem_rows, struct_rows = await asyncio.gather(elem_coro, struct_coro)
+        elif elem_coro is not None:
+            elem_rows, struct_rows = await elem_coro, []
+        elif struct_coro is not None:
+            elem_rows, struct_rows = [], await struct_coro
+        else:
+            elem_rows, struct_rows = [], []
+
+        for row in elem_rows:
+            nid = str(row["id"])
+            candidates[nid] = row
+            lex_scores[nid] = float(row.get("lexical_score") or 0.0)
+            sources[nid] = {MatchSource.FULLTEXT}
+
+        for row in struct_rows:
+            nid = str(row["id"])
+            candidates.setdefault(nid, row)
+            lex_scores[nid] = max(lex_scores.get(nid, 0.0), float(row.get("lexical_score") or 0.0))
+            sources.setdefault(nid, set()).add(MatchSource.FULLTEXT)
+
+        if not candidates:
+            return None
+        return candidates, lex_scores, sources
+
+    @staticmethod
+    def _score_dicom_candidates(
+        query_text: str,
+        candidates: Dict[str, Dict[str, Any]],
+        lex_scores: Dict[str, float],
+        sources: Dict[str, Set[MatchSource]],
+        *,
+        query_vec: Optional[List[float]],
+        candidate_vec_cache: Optional[Dict[str, List[float]]],
+        vectors_allowed: bool,
+        limit: int,
+    ) -> List[SearchHit]:
+        max_lex = max(lex_scores.values(), default=1.0) or 1.0
+        norm_query_compact = "".join(query_text.strip().lower().split())
+        hits: List[SearchHit] = []
+        for nid, row in candidates.items():
+            raw_lex = lex_scores.get(nid, 0.0)
+            v_score: Optional[float] = None
+            if (
+                vectors_allowed
+                and query_vec is not None
+                and candidate_vec_cache is not None
+                and nid in candidate_vec_cache
+            ):
+                v_score = cosine_similarity(query_vec, candidate_vec_cache[nid])
+            norm_lex = (raw_lex / max_lex) if max_lex > 0 else 0.0
+
+            kw_bonus = 0.0
+            if norm_query_compact:
+                for exact_field in (row.get("keyword"), row.get("name"), row.get("tag_hex"), row.get("code")):
+                    if exact_field and "".join(str(exact_field).strip().lower().split()) == norm_query_compact:
+                        kw_bonus = 0.05
+                        break
+
+            row_sources = set(sources[nid])
+            if v_score is not None:
+                row_sources.add(MatchSource.HYBRID)
+                score = min(0.99, 0.65 * max(0.0, v_score) + 0.35 * norm_lex + kw_bonus)
+            else:
+                score = min(0.99, 0.72 * norm_lex + kw_bonus)
+
+            hits.append(
+                _build_dicom_hit(
+                    row,
+                    score=round(score, 4),
+                    match_sources=sorted(row_sources, key=lambda s: s.value),
+                    lexical_score=raw_lex if raw_lex > 0 else None,
+                    vector_score=v_score,
+                )
+            )
+
+        hits.sort(key=lambda h: (-h.score, h.coding.display.lower()))
+        return hits[:limit]
+
     async def _search_dicom(
         self,
         *,
@@ -2317,64 +3183,17 @@ class SearchService:
         precomputed_query_vec: Optional[List[float]] = None,
         candidate_vec_cache: Optional[Dict[str, List[float]]] = None,
     ) -> List[SearchHit]:
-        lucene_query = build_lucene_query(query_text)
-        if not lucene_query:
+        retrieved = await self._retrieve_dicom_candidates(
+            query_text=query_text,
+            entity_types=entity_types,
+            valid_only=valid_only,
+            rerank_with_embeddings=rerank_with_embeddings,
+            limit=limit,
+            test_id=test_id,
+        )
+        if retrieved is None:
             return []
-
-        labels = [et.value for et in entity_types]
-        fetch_limit = max(limit * 4, 30) if rerank_with_embeddings else max(limit * 3, 25)
-
-        candidates: Dict[str, Dict[str, Any]] = {}
-        lex_scores: Dict[str, float] = {}
-        sources: Dict[str, Set[MatchSource]] = {}
-
-        # 1) Lexical retrieval over DICOM Lucene full-text indexes
-        if SearchEntityType.DICOM_ELEMENT in entity_types:
-            elem_index_limit = _compute_fulltext_index_limit(
-                fetch_limit,
-                test_id=test_id,
-            )
-            elem_rows = await self.client.execute_query(
-                _DICOM_ELEMENT_FULLTEXT_CYPHER,
-                {
-                    "lucene_query": lucene_query,
-                    "index_limit": elem_index_limit,
-                    "valid_only": valid_only,
-                    "limit": fetch_limit,
-                    "test_id": test_id,
-                },
-            )
-            for row in elem_rows:
-                nid = str(row["id"])
-                candidates[nid] = row
-                lex_scores[nid] = float(row.get("lexical_score") or 0.0)
-                sources[nid] = {MatchSource.FULLTEXT}
-
-        struct_labels = [lbl for lbl in labels if lbl in _DICOM_STRUCTURAL_LABELS]
-        if struct_labels:
-            struct_index_limit = _compute_fulltext_index_limit(
-                fetch_limit,
-                has_filters=len(struct_labels) < len(_DICOM_STRUCTURAL_LABELS),
-                test_id=test_id,
-            )
-            struct_rows = await self.client.execute_query(
-                _DICOM_STRUCTURE_FULLTEXT_CYPHER,
-                {
-                    "lucene_query": lucene_query,
-                    "index_limit": struct_index_limit,
-                    "labels": struct_labels,
-                    "limit": fetch_limit,
-                    "test_id": test_id,
-                },
-            )
-            for row in struct_rows:
-                nid = str(row["id"])
-                candidates.setdefault(nid, row)
-                lex_scores[nid] = max(lex_scores.get(nid, 0.0), float(row.get("lexical_score") or 0.0))
-                sources.setdefault(nid, set()).add(MatchSource.FULLTEXT)
-
-        if not candidates:
-            return []
+        candidates, lex_scores, sources = retrieved
 
         # 2) Runtime local in-memory vector reranking (shared with Clinical search)
         vec_scores: Dict[str, float] = {}
@@ -2484,6 +3303,14 @@ class SearchService:
                 if msg not in warnings:
                     warnings.append(msg)
                 return None
+            if self._use_embedding_actor():
+                return await search_actor_runtime.compute_vectors_async(
+                    texts,
+                    embed_cfg,
+                    task_type=task_type,
+                    embedding_cache=self.embedding_service.cache,
+                    settings=self.settings,
+                )
             return await self.embedding_service.compute_vectors(texts, embed_cfg, task_type=task_type)
         except Exception as exc:
             logger.warning("search_embedding_fallback", tag=embedding_tag, error=str(exc))
@@ -2502,28 +3329,43 @@ class SearchService:
         related_limit: int,
         test_id: Optional[str],
     ) -> None:
-        for hit in hits:
-            if hit.related:
-                continue
-            if hit.entity_type == SearchEntityType.CONCEPT and hit.properties.get("vocabulary"):
-                hit.related = await self.find_related_concepts(
-                    str(hit.properties["vocabulary"]),
-                    hit.coding.code,
-                    direction=direction,
-                    include_shared_attributes=include_shared_attributes,
-                    valid_only=valid_only,
-                    limit=related_limit,
-                    test_id=test_id,
-                )
-            elif hit.entity_type == SearchEntityType.DICOM_ELEMENT:
-                refreshed = await self.lookup_dicom(
-                    hit.coding.code,
-                    include_related=True,
-                    related_limit=related_limit,
-                    test_id=test_id,
-                )
-                if refreshed is not None:
-                    hit.related = refreshed.related
+        targets = [
+            hit
+            for hit in hits
+            if not hit.related
+            and (
+                (hit.entity_type == SearchEntityType.CONCEPT and hit.properties.get("vocabulary"))
+                or hit.entity_type == SearchEntityType.DICOM_ELEMENT
+            )
+        ]
+        if not targets:
+            return
+
+        sem = asyncio.Semaphore(8)
+
+        async def _attach_one(hit: SearchHit) -> None:
+            async with sem:
+                if hit.entity_type == SearchEntityType.CONCEPT and hit.properties.get("vocabulary"):
+                    hit.related = await self.find_related_concepts(
+                        str(hit.properties["vocabulary"]),
+                        hit.coding.code,
+                        direction=direction,
+                        include_shared_attributes=include_shared_attributes,
+                        valid_only=valid_only,
+                        limit=related_limit,
+                        test_id=test_id,
+                    )
+                elif hit.entity_type == SearchEntityType.DICOM_ELEMENT:
+                    refreshed = await self.lookup_dicom(
+                        hit.coding.code,
+                        include_related=True,
+                        related_limit=related_limit,
+                        test_id=test_id,
+                    )
+                    if refreshed is not None:
+                        hit.related = refreshed.related
+
+        await asyncio.gather(*(_attach_one(hit) for hit in targets))
 
     @staticmethod
     def _row_to_related_hit(

@@ -46,7 +46,7 @@ gosmart-dictionary-service/
 │       ├── db/                        # Neo4j async/sync driver & Cypher schema loader/DDL
 │       ├── api/                       # Versioned REST endpoints (`/api/v1/health`, `/auth`, `/chat`)
 │       ├── web/                       # Multi-page HTML portal (Jinja2 templates + static CSS/JS)
-│       ├── actor/                     # Pykka ThreadingActors (DicomIngestionActor, ClinicalTermsIngestionActor)
+│       ├── actor/                     # Pykka ThreadingActors (Ingestion + GraphQuery/Embedding/LLMExpansion pools)
 │       ├── ingestor/                  # Batched Neo4j dictionary ingesters (DicomIngesterService, ClinicalTermsIngesterService)
 │       ├── model/                     # Pydantic domain models (System, Auth, LLM_Config, Embedding, Search, DICOM, Clinical)
 │       ├── nlu/                       # External `gosmart-clinical-nlu` intent specs (`find_coding_schema`)
@@ -94,6 +94,13 @@ Configuration is loaded from `.env` (and environment variables prefixed with `GO
 | `GOSMART_DS_NLU_LLM_EXPANSION_ENABLED` | `true` | Enable LLM alternate search phrase synthesis (`gemini-3.1-flash-lite`) during NLU parsing |
 | `GOSMART_DS_NLU_MAX_ALTERNATE_PHRASES` | `3` | Maximum alternate clinical/DICOM search phrases synthesized per query |
 | `GOSMART_DS_NLU_SCHEMA_CACHE_TTL_SEC` | `60` | TTL (seconds) for caching active Neo4j loaded coding schemas during NLU schema checks |
+| `GOSMART_DS_SEARCH_ACTORS_ENABLED` | `true` | Enable bounded Pykka `ThreadingActor` pools for concurrent Neo4j read queries, embeddings, and LLM query expansion |
+| `GOSMART_DS_GRAPH_QUERY_ACTOR_POOL_SIZE` | `8` | Worker pool size for `GraphQueryActor` (sync Neo4j Bolt read transactions) |
+| `GOSMART_DS_EMBEDDING_ACTOR_POOL_SIZE` | `4` | Worker pool size for `EmbeddingActor` (persistent per-actor Genkit event loops + shared vector cache) |
+| `GOSMART_DS_LLM_EXPANSION_ACTOR_POOL_SIZE` | `4` | Worker pool size for `LLMExpansionActor` (persistent per-actor Genkit event loops) |
+| `GOSMART_DS_LLM_CONFIG_CACHE_TTL_SEC` | `60` | TTL (seconds) for caching active Neo4j `LLM_Config` records resolved by tag |
+| `GOSMART_DS_EMBEDDING_CACHE_MAX_SIZE` | `4096` | Maximum ephemeral runtime vectors cached in memory (LRU eviction; `0` disables cache) |
+| `GOSMART_DS_EMBEDDING_CACHE_TTL_SEC` | `300` | TTL (seconds) for ephemeral in-memory runtime embedding vectors |
 | `GOSMART_DS_GOOGLE_AI_API_KEY` | *(unset)* | Google AI Studio API key (also accepts `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_API_KEY`) |
 | `GOSMART_DS_VERTEX_AI_API_KEY` | *(unset)* | Optional Vertex AI API key (referenced via `${GOSMART_DS_VERTEX_AI_API_KEY}`; also Google AI fallback) |
 | `GOSMART_DS_VERTEX_AI_LOCATION` | `us-central1` | Default Google Cloud / Vertex AI region |
@@ -176,8 +183,8 @@ uv run gosmart-clinical-nlu parse --model nlu_models/intent_models.zip "Look up 
 1. **Trained spaCy NLU Extraction**: Loads `nlu_models/intent_models.zip` via `gosmart-clinical-nlu` to extract coding schemas, clinical codes, DICOM tags, and DICOM UIDs, and dynamically alerts the caller via `SearchResponse.warnings` when a mentioned schema is not loaded in the active Neo4j database (e.g., demo subsets or unsupported schemas like `RxNorm`).
 2. **Deterministic Exact Hits (`score = 1.0`)**: Resolved codes/tags remain at the top of `hits` with `MatchSource.EXACT_CODE` (unknown codes in loaded schemas emit a warning and are skipped so raw numbers are never hallucinated).
 3. **Reverse-Lookup Query Rewriting**: Replaces extracted code spans in the query string with their human-readable Neo4j `Concept.display` / `DicomElement.name` (`nlu.rewritten_query`).
-4. **LLM Alternate Phrase Synthesis (`gemini-3.1-flash-lite`)**: Uses the active `inference-v1` `LLM_Config` via Genkit (`expand_with_llm=True` by default, with graceful fallback if offline) to synthesize medical/DICOM synonyms (`nlu.synthesized_phrases`).
-5. **Discounted Hybrid Aggregation**: Executes Neo4j Lucene full-text retrieval (`concept_fulltext_idx`, `dicom_element_fulltext_idx`, `dicom_structure_fulltext_idx`) followed by local in-memory runtime vector embedding cosine reranking across both Clinical Concepts and DICOM entities for the rewritten query and synthesized phrases, aggregating discovered matches beneath deterministic hits at discounted probabilities (`<= 0.85`).
+4. **Wave 1 Concurrent Discovery + LLM Alternate Phrase Synthesis (`gemini-3.1-flash-lite`)**: Dispatches LLM synonym synthesis (`LLMExpansionActor` pool over active `inference-v1` `LLM_Config`) concurrently alongside deterministic exact lookups, primary query embedding (`EmbeddingActor` pool with LRU/TTL vector cache), and primary Clinical/DICOM Neo4j full-text + parent convergence retrieval (`GraphQueryActor` pool).
+5. **Wave 2 Synthesized Discovery & Discounted Hybrid Aggregation**: Runs synthesized phrases concurrently across Neo4j Clinical + DICOM indexes, batch-embeds only newly discovered delta candidates (`math.sumprod` C-accelerated cosine similarity), and aggregates discovered matches beneath deterministic hits at discounted probabilities (`<= 0.85`), with concurrent `find_related_concepts` enrichment when `include_related=true`.
 
 ```python
 from gosmart_dictionary_service.model.search import ResponseFormat, SearchEntityType

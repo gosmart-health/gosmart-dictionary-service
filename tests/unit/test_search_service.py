@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any, Dict, List, Optional, Sequence
 
 import pytest
@@ -221,7 +222,9 @@ def test_search_clinical_parent_convergence_and_embedding_rerank() -> None:
     assert resp.hits[0].coding.code == "233604007"
     assert MatchSource.IS_A_PARENT in resp.hits[0].match_sources
     assert MatchSource.HYBRID in resp.hits[0].match_sources
-    assert resp.hits[0].vector_score is not None and resp.hits[0].vector_score > 0.95
+    vec_score = resp.hits[0].vector_score
+    assert vec_score is not None
+    assert vec_score > 0.95
 
     # Verify FHIR and Compact projections
     fhir_wire = resp.to_wire(ResponseFormat.FHIR)
@@ -475,14 +478,18 @@ def test_exact_code_triggers_reverse_lookup_llm_expansion_and_discounted_hybrid_
     assert MatchSource.HYBRID in dicom_hit.match_sources
     assert dicom_hit.vector_score is not None and dicom_hit.vector_score > 0.90
 
-    # Verify phrases were batch-embedded in a single initial compute_vectors call
-    assert fake_emb.calls[0] == [
-        "CT Chest for screening",
+    # Verify Two-Wave embedding batching: Wave 1 embeds primary phrase + primary docs in parallel
+    # with LLM expansion; Wave 2 batch-embeds synthesized phrases and performs zero duplicate doc embeds.
+    query_batches = [c for c, t in zip(fake_emb.calls, fake_emb.task_types) if t == "RETRIEVAL_QUERY"]
+    doc_batches = [c for c, t in zip(fake_emb.calls, fake_emb.task_types) if t == "RETRIEVAL_DOCUMENT"]
+    assert query_batches[0] == ["CT Chest for screening"]
+    assert query_batches[1] == [
         "thoracic computed tomography screening",
         "chest CT slice thickness",
     ]
-    assert fake_emb.task_types[0] == "RETRIEVAL_QUERY"
-    assert all(t == "RETRIEVAL_DOCUMENT" for t in fake_emb.task_types[1:])
+    flat_docs = [doc for batch in doc_batches for doc in batch]
+    assert len(doc_batches) == 1
+    assert len(flat_docs) == len(set(flat_docs))
 
 
 def test_unknown_code_and_unloaded_schema_guardrails_in_search_service() -> None:
@@ -824,12 +831,15 @@ def test_search_dicom_hybrid_lucene_in_memory_rerank_llm_expansion_and_fallback(
     assert MatchSource.HYBRID in resp.hits[0].match_sources
     assert MatchSource.LLM_EXPANSION in resp.hits[0].match_sources
 
-    # Verify candidate_vec_cache prevented re-embedding DICOM candidates on the 2nd phrase:
-    # Call 0 embeds the 2 query phrases; Call 1 embeds the 2 unique DICOM candidates; zero extra calls!
-    assert len(fake_emb.calls) == 2
-    assert len(fake_emb.calls[0]) == 2
-    assert len(fake_emb.calls[1]) == 2
-    assert fake_emb.task_types == ["RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT"]
+    # Verify Two-Wave candidate_vec_cache prevented re-embedding DICOM candidates on the 2nd phrase:
+    # Wave 1 embeds primary query + the 2 unique DICOM candidates; Wave 2 embeds synthesized query;
+    # zero extra document embedding calls!
+    assert len(fake_emb.calls) == 3
+    query_batches = [c for c, t in zip(fake_emb.calls, fake_emb.task_types) if t == "RETRIEVAL_QUERY"]
+    doc_batches = [c for c, t in zip(fake_emb.calls, fake_emb.task_types) if t == "RETRIEVAL_DOCUMENT"]
+    assert query_batches == [["de-identify patient name"], ["anonymize patient name tag"]]
+    assert len(doc_batches) == 1
+    assert len(doc_batches[0]) == 2
 
     # Graceful fallback when embedding service fails
     failing_svc = SearchService(
@@ -850,3 +860,182 @@ def test_search_dicom_hybrid_lucene_in_memory_rerank_llm_expansion_and_fallback(
     assert fb_resp.hits[0].vector_score is None
     assert MatchSource.HYBRID not in fb_resp.hits[0].match_sources
     assert any("falling back" in w.lower() for w in fb_resp.warnings)
+
+
+def test_two_wave_overlaps_llm_with_primary_search_and_dedups_delta_candidates() -> None:
+    """Wave 1 runs LLM synthesis concurrently with primary Neo4j + embedding calls; Wave 2 embeds only deltas."""
+    primary_doc = {
+        "id": "cid-primary-1",
+        "vocabulary_id": "SNOMED",
+        "code": "233604007",
+        "display": "Pneumonia",
+        "system_uri": "http://snomed.info/sct",
+        "coding_macro": "http://snomed.info/sct|233604007|Pneumonia",
+        "domain_id": "Condition",
+        "concept_class_id": "Disorder",
+        "standard_concept": "S",
+        "invalid_reason": None,
+        "synonyms": [],
+        "lexical_score": 14.0,
+    }
+    delta_doc = {
+        "id": "cid-delta-2",
+        "vocabulary_id": "SNOMED",
+        "code": "385093006",
+        "display": "Community acquired pneumonia",
+        "system_uri": "http://snomed.info/sct",
+        "coding_macro": "http://snomed.info/sct|385093006|Community acquired pneumonia",
+        "domain_id": "Condition",
+        "concept_class_id": "Disorder",
+        "standard_concept": "S",
+        "invalid_reason": None,
+        "synonyms": [],
+        "lexical_score": 12.0,
+    }
+
+    class _TimedFakeNeo4jClient(_FakeNeo4jClient):
+        async def execute_query(
+            self,
+            query: str,
+            parameters: Optional[Dict[str, Any]] = None,
+            database: Optional[str] = None,
+        ) -> List[Dict[str, Any]]:
+            params = dict(parameters or {})
+            if "concept_fulltext_idx" in query:
+                await asyncio.sleep(0.06)
+                self.calls.append((query, params))
+                if "alveolar" in str(params.get("lucene_query", "")).lower():
+                    return [primary_doc, delta_doc]
+                return [primary_doc]
+            return await super().execute_query(query, parameters, database)
+
+    class _TimedFakeEmbeddingService(_FakeEmbeddingService):
+        async def compute_vectors(
+            self,
+            texts: Sequence[str],
+            config: LLM_Config,
+            *,
+            task_type: str = "RETRIEVAL_DOCUMENT",
+            titles: Optional[Sequence[Optional[str]]] = None,
+        ) -> List[List[float]]:
+            await asyncio.sleep(0.04)
+            return await super().compute_vectors(texts, config, task_type=task_type, titles=titles)
+
+    class _SlowAsyncNLUService(ClinicalNLUService):
+        async def expand_phrases_async(  # type: ignore[override]
+            self,
+            *,
+            seed_query: str,
+            raw_query: str,
+            normalized_query: str,
+            context_notes: Sequence[str],
+            max_phrases: Optional[int] = None,
+            warnings: List[str],
+        ) -> List[str]:
+            del seed_query, raw_query, normalized_query, context_notes, max_phrases, warnings
+            await asyncio.sleep(0.10)
+            return ["alveolar lung infection"]
+
+    fake_client = _TimedFakeNeo4jClient(
+        {
+            "collect(DISTINCT cs.vocabulary_id) AS code_systems": [{"code_systems": ["SNOMED"], "has_dicom": False}],
+        }
+    )
+    fake_emb = _TimedFakeEmbeddingService(
+        vectors_by_substring={
+            "acute pneumonia": [1.0, 0.0, 0.0],
+            "alveolar lung infection": [0.95, 0.31, 0.0],
+            "233604007": [0.98, 0.19, 0.0],
+            "385093006": [0.92, 0.39, 0.0],
+        }
+    )
+    nlu = _SlowAsyncNLUService(client=fake_client)  # type: ignore[arg-type]
+    svc = SearchService(client=fake_client, embedding_service=fake_emb, nlu_service=nlu)  # type: ignore[arg-type]
+    svc.llm_config_service = _FakeLLMConfigService(_make_dummy_llm_config())  # type: ignore[assignment]
+
+    t0 = time.perf_counter()
+    resp = svc.search_sync(
+        "acute pneumonia",
+        entity_types=[SearchEntityType.CONCEPT],
+        expand_with_llm=True,
+        rerank_with_embeddings=True,
+        limit=5,
+    )
+    elapsed = time.perf_counter() - t0
+
+    assert resp.total_hits == 2
+    # Wave 1 overlapped LLM (0.10s) with primary fulltext (0.06s) + primary embeddings (0.04s);
+    # Wave 2 ran synthesized fulltext + query embed (0.06s) + delta doc embed (0.04s).
+    # Sequential would be ~0.34s+; overlapped stays well under 0.27s.
+    assert elapsed < 0.27
+
+    doc_batches = [c for c, t in zip(fake_emb.calls, fake_emb.task_types) if t == "RETRIEVAL_DOCUMENT"]
+    assert len(doc_batches) == 2
+    # Wave 1 embedded cid-primary-1; Wave 2 embedded ONLY delta cid-delta-2 (no duplicate!)
+    assert len(doc_batches[0]) == 1 and "233604007" in doc_batches[0][0]
+    assert len(doc_batches[1]) == 1 and "385093006" in doc_batches[1][0]
+
+
+def test_find_related_concepts_and_attach_related_execute_concurrently() -> None:
+    """Verify find_related_concepts and _attach_related_to_hits fan out Neo4j queries concurrently."""
+
+    class _DelayedRelatedClient(_FakeNeo4jClient):
+        async def execute_query(
+            self,
+            query: str,
+            parameters: Optional[Dict[str, Any]] = None,
+            database: Optional[str] = None,
+        ) -> List[Dict[str, Any]]:
+            if "'forward' AS direction" in query or "'reverse' AS direction" in query or "shared_count" in query:
+                await asyncio.sleep(0.05)
+            return await super().execute_query(query, parameters, database)
+
+    fake_client = _DelayedRelatedClient(
+        {
+            "'forward' AS direction": [
+                {
+                    "id": "rel-1",
+                    "direction": "forward",
+                    "rel_type": "IS_A",
+                    "relationship_id": "Is a",
+                    "vocabulary_id": "SNOMED",
+                    "code": "111",
+                    "display": "Parent",
+                    "system_uri": "http://snomed.info/sct",
+                }
+            ],
+            "'reverse' AS direction": [],
+            "count(DISTINCT axis) AS shared_count": [],
+        }
+    )
+    svc = SearchService(client=fake_client, embedding_service=_FakeEmbeddingService())  # type: ignore[arg-type]
+    from gosmart_dictionary_service.model.search import FHIRCoding, SearchHit
+
+    hits = [
+        SearchHit(
+            id=f"seed-{i}",
+            entity_type=SearchEntityType.CONCEPT,
+            score=0.9,
+            coding=FHIRCoding(system="http://snomed.info/sct", code=str(200 + i), display=f"Term {i}"),
+            macro=f"http://snomed.info/sct|{200 + i}|Term {i}",
+            properties={"vocabulary": "SNOMED"},
+        )
+        for i in range(3)
+    ]
+
+    t0 = time.perf_counter()
+    asyncio.run(
+        svc._attach_related_to_hits(
+            hits,
+            direction=RelationDirection.BOTH,
+            include_shared_attributes=True,
+            valid_only=True,
+            related_limit=5,
+            test_id=None,
+        )
+    )
+    elapsed = time.perf_counter() - t0
+
+    assert all(len(h.related) == 1 for h in hits)
+    # 3 hits * 3 directional queries * 0.05s = 0.45s serially; concurrent fan-out completes near ~0.05-0.08s
+    assert elapsed < 0.20
