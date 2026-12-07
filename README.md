@@ -16,6 +16,7 @@ and Genkit-powered LLM flows for terminology resolution and enrichment.
 | Logging     | [`structlog`](https://www.structlog.org/) + 7-day rotating JSON file logs |
 | LLM flows   | [`genkit`](https://python.api.genkit.dev/) (`genkit-ollama`, `genkit-google-genai`) |
 | NLU         | `gosmart-clinical-nlu` (spaCy `textcat` + `entity_ruler` intent plugin + Genkit query expansion) |
+| Models      | `gosmart-models` (`models.dictionary` shared Pydantic v2 REST contracts via peer `../gosmart-models/python`) |
 | Graph store | [`neo4j`](https://neo4j.com/docs/python-manual/current/)         |
 | Concurrency | [`pykka`](https://pykka.readthedocs.io/) (Actor Model)           |
 | Docs site   | [`zensical`](https://zensical.org/) (`docs` dependency group)    |
@@ -25,6 +26,7 @@ and Genkit-powered LLM flows for terminology resolution and enrichment.
 - Python 3.14 (pinned in [`.python-version`](./.python-version))
 - [uv](https://docs.astral.sh/uv/)
 - Neo4j `2026.09+` (Cypher 25 native `SEARCH` clause for Lucene full-text index queries)
+- Peer checkout of [`gosmart-models`](https://github.com/gosmart-health/gosmart-models) at `../gosmart-models` (required by `[tool.uv.sources]` in [`pyproject.toml`](./pyproject.toml) for shared `models.dictionary` API contracts)
 
 ## Project layout
 
@@ -44,7 +46,7 @@ gosmart-dictionary-service/
 │       ├── main.py                    # FastAPI app factory, lifespan, MCP mounts, static assets & web mount
 │       ├── core/                      # Settings (`GOSMART_DS_*`), security, auth deps & structlog
 │       ├── db/                        # Neo4j async/sync driver & Cypher schema loader/DDL
-│       ├── api/                       # Versioned REST endpoints (`/api/v1/health`, `/auth`, `/chat`)
+│       ├── api/                       # Versioned REST endpoints (`/api/v1/health`, `/auth`, `/chat`, `/dicom`)
 │       ├── web/                       # Multi-page HTML portal (Jinja2 templates + static CSS/JS)
 │       ├── actor/                     # Pykka ThreadingActors (Ingestion + GraphQuery/Embedding/LLMExpansion pools)
 │       ├── ingestor/                  # Batched Neo4j dictionary ingesters (DicomIngesterService, ClinicalTermsIngesterService)
@@ -128,6 +130,9 @@ Configuration is loaded from `.env` (and environment variables prefixed with `GO
 ## Getting started
 
 ```bash
+# Ensure sibling gosmart-models repo is checked out beside this repository
+# (expected at ../gosmart-models)
+
 # Install runtime + dev + docs dependencies
 uv sync --all-groups
 
@@ -265,6 +270,12 @@ Example MCP client configuration (Streamable HTTP or local `stdio`):
   - Health endpoint: <http://127.0.0.1:8081/api/v1/health>
   - Auth & API Keys: `/api/v1/auth/register`, `/api/v1/auth/verify-email`, `/api/v1/auth/login`, `/api/v1/auth/me`, `/api/v1/auth/keys`
   - AI Chat: `POST /api/v1/chat` (supports `scope` = `auto` | `clinical` | `dicom`, `include_related`, NLU routing metadata, warnings, drill-down citations, `quota` metadata, and `X-RateLimit-*` / `429 Retry-After` headers; authenticated via session cookie, JWT Bearer token, or `X-API-Key`)
+  - DICOM Dictionary *(endpoint stubs returning HTTP `501`, shared `models.dictionary` contracts, optional auth via `X-API-Key` / Bearer JWT / cookie)*:
+    - `GET /api/v1/dicom/health` (`DictionaryServiceStatus`)
+    - `GET /api/v1/dicom/ciods/{sop_class_uid}` (`CiodSpecification`)
+    - `GET /api/v1/dicom/containers/{container_id}/elements` (`list[ElementRequirementSpec]`)
+    - `GET /api/v1/dicom/elements/{tag}` (`ElementDictionaryEntry`)
+    - `GET /api/v1/dicom/context-groups/{cid}` (`ContextGroupSpecification`)
   - MCP Streamable HTTP: `POST /mcp` (and `/mcp/`)
   - MCP SSE: `GET /mcp-sse/sse` & `POST /mcp-sse/messages/`
 

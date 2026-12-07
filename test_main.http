@@ -47,3 +47,30 @@ X-API-Key: gs_dict_replace_me
 }
 
 ###
+
+# DICOM Dictionary Endpoints (servicing gosmart-dicom-compliance-kit)
+
+GET http://127.0.0.1:8081/api/v1/dicom/health
+Accept: application/json
+
+###
+
+GET http://127.0.0.1:8081/api/v1/dicom/ciods/1.2.840.10008.5.1.4.1.1.2
+Accept: application/json
+
+###
+
+GET http://127.0.0.1:8081/api/v1/dicom/containers/patient/elements
+Accept: application/json
+
+###
+
+GET http://127.0.0.1:8081/api/v1/dicom/elements/00180050
+Accept: application/json
+
+###
+
+GET http://127.0.0.1:8081/api/v1/dicom/context-groups/29
+Accept: application/json
+
+###

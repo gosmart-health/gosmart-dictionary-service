@@ -9,10 +9,14 @@ description: Install, run, ingest, and test the Gosmart.Health Dictionary Servic
 
 - Python 3.14 (pinned in `.python-version`)
 - [uv](https://docs.astral.sh/uv/)
+- Peer checkout of [`gosmart-models`](https://github.com/gosmart-health/gosmart-models) at `../gosmart-models` (used as an editable `uv` dependency for shared `models.dictionary` API contracts)
 
 ## Installation
 
 ```bash
+# Ensure sibling gosmart-models repo is checked out beside gosmart-dictionary-service
+# (expected at ../gosmart-models)
+
 # Install runtime + dev + docs dependencies
 uv sync --all-groups
 ```
@@ -109,6 +113,12 @@ uv run gosmart-ds mcp --transport streamable-http --host 127.0.0.1 --port 8082
   - Health endpoint: <http://127.0.0.1:8081/api/v1/health>
   - Auth & API Keys: `/api/v1/auth/register`, `/api/v1/auth/verify-email`, `/api/v1/auth/login`, `/api/v1/auth/me`, `/api/v1/auth/keys`
   - AI Chat: `POST /api/v1/chat` (supports `scope` = `auto` | `clinical` | `dicom`, `include_related`, NLU routing metadata, warnings, drill-down citations, `quota` metadata, and `X-RateLimit-*` / `429 Retry-After` headers; authenticated via session cookie, JWT Bearer token, or `X-API-Key`)
+  - DICOM Dictionary *(endpoint stubs returning HTTP `501`, shared `models.dictionary` contracts, optional auth via `X-API-Key` / Bearer JWT / cookie)*:
+    - `GET /api/v1/dicom/health` (`DictionaryServiceStatus`)
+    - `GET /api/v1/dicom/ciods/{sop_class_uid}` (`CiodSpecification`)
+    - `GET /api/v1/dicom/containers/{container_id}/elements` (`list[ElementRequirementSpec]`)
+    - `GET /api/v1/dicom/elements/{tag}` (`ElementDictionaryEntry`)
+    - `GET /api/v1/dicom/context-groups/{cid}` (`ContextGroupSpecification`)
 - **MCP Server Transports & Interactive Sessions**:
   - Streamable HTTP: `http://127.0.0.1:8081/mcp` (serves both `/mcp` and `/mcp/` directly without `307` redirects)
   - SSE: `http://127.0.0.1:8081/mcp-sse`
@@ -209,7 +219,7 @@ gosmart-dictionary-service/
 │       ├── main.py                    # FastAPI app factory, lifespan, MCP mounts, static assets & web mount
 │       ├── core/                      # Settings (`GOSMART_DS_*`), security, auth deps & structlog
 │       ├── db/                        # Neo4j async/sync driver & Cypher schema loader/DDL
-│       ├── api/                       # Versioned REST endpoints (`/api/v1/health`, `/auth`, `/chat`)
+│       ├── api/                       # Versioned REST endpoints (`/api/v1/health`, `/auth`, `/chat`, `/dicom`)
 │       ├── web/                       # Multi-page HTML portal (Jinja2 templates + static CSS/JS)
 │       ├── actor/                     # Pykka ThreadingActors (Ingestion + GraphQuery/Embedding/LLMExpansion pools)
 │       ├── ingestor/                  # Batched Neo4j dictionary ingesters (DicomIngesterService, ClinicalTermsIngesterService)

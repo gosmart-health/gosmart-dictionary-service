@@ -137,7 +137,7 @@ flowchart TD
 | **Runtime & Packaging** | Python `>=3.14`, `uv`, `hatchling` | `src/gosmart_dictionary_service` layout; CPU-only runtime container |
 | **Edge & Abuse Protection** | Cloudflare + FastAPI Rate-Limit Middleware | Cloudflare WAF / L3–L7 DDoS protection + per-key `X-API-Key` quotas |
 | **Registration & Email** | `argon2-cffi`, `httpx` + **Brevo API** | Email + password registration with Brevo email confirmation |
-| **HTTP API** | `fastapi` + `uvicorn[standard]` | Versioned under `/api/v1` |
+| **HTTP API** | `fastapi` + `uvicorn[standard]` | Versioned under `/api/v1`; shares `models.dictionary` contracts via peer `gosmart-models` |
 | **MCP Server** | `mcp` Python SDK (`>=2.3,<3`) | Streamable HTTP (`/mcp`), SSE (`/mcp-sse`), and CLI `STDIO` transports with stateful `MCPSessionContextStore` |
 | **CLI** | `argparse` (`__main__.py`) | Entry points: `gosmart-dictionary-service`, `gosmart-ds` (`serve`, `mcp`, `bootstrap`, `ingest-dicom`, `ingest-clinical-terms`) |
 | **Graph & Full-Text Store** | Standalone `neo4j` (`>=6.4`) | Dedicated non-PHI graph + Neo4j Lucene Full-Text Indexes (Cypher 25 `SEARCH`) |
@@ -392,6 +392,16 @@ To guarantee **zero hallucinated codes** while aiding cross-domain discovery acr
 #### Grounded Dictionary AI Chat API (`/api/v1/chat`)
 
 - `POST /api/v1/chat` — Natural-language clinical terminology and DICOM assistant backed by `DictionaryChatService` (`scope="auto" | "clinical" | "dicom"`, `include_related`, NLU routing metadata, warnings, drill-down FHIR citations, and `quota` status; authenticated via session cookie, JWT Bearer token, or `X-API-Key`; metered at `1` query per request for `PUBLIC` tier with `X-RateLimit-*` and `429 Retry-After` headers).
+
+#### DICOM Dictionary API (`/api/v1/dicom` — `models.dictionary` contracts, optional auth)
+
+Endpoint stubs servicing `gosmart-dicom-compliance-kit` (`HttpDictionaryClient`), declaring shared `models.dictionary` response models from `gosmart-models` (`HTTP 501 Not Implemented` until Neo4j queries are wired; optional auth via `X-API-Key`, Bearer JWT, or session cookie):
+
+- `GET /api/v1/dicom/health` — Returns `DictionaryServiceStatus` (DICOM dictionary availability and active edition metadata).
+- `GET /api/v1/dicom/ciods/{sop_class_uid}` — Returns `CiodSpecification` (Composite IOD, Modules, and Functional Group Macros for a SOP Class UID).
+- `GET /api/v1/dicom/containers/{container_id}/elements` — Returns `list[ElementRequirementSpec]` (attribute requirement rules for a Module or Macro container).
+- `GET /api/v1/dicom/elements/{tag}` — Returns `ElementDictionaryEntry` (normative PS3.6 metadata and PS3.15 confidentiality flags for a tag).
+- `GET /api/v1/dicom/context-groups/{cid}` — Returns `ContextGroupSpecification` (normative PS3.16 coded concepts and extensibility for a CID).
 
 #### Terminology Dictionary API (`/api/v1/dictionary` — requires `X-API-Key`)
 
