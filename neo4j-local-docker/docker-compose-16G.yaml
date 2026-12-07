@@ -9,7 +9,8 @@ services:
     volumes:
       - neo4j_data_ds:/data
     environment:
-      - NEO4J_AUTH=none
+      # Define NEO4J_PASSWORD in .env file (or override via env) to set a strong password for the neo4j user.
+      - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD}
       # Query-centric sizing for a dedicated 16 GB RAM host (Lucene full-text + graph).
       # Budget: 4G Heap (initial=max) + 6G Neo4j PageCache + ~4.5G OS PageCache (Lucene mmap) + ~1.5G OS/JVM off-heap.
       - NEO4J_server_memory_heap_initial__size=${NEO4J_HEAP_INITIAL:-4G}
