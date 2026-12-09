@@ -9,6 +9,7 @@ Follows AGENTS.md testing policy:
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,8 @@ from gosmart_dictionary_service.core.config import get_settings
 from gosmart_dictionary_service.db.neo4j import Neo4jClient
 from gosmart_dictionary_service.ingestor.dicom_ingestor import DicomIngesterService
 from gosmart_dictionary_service.model.actor_message import DicomIngestMessage
-from gosmart_dictionary_service.model.result import STATUS_OK
+from gosmart_dictionary_service.model.result import STATUS_NOT_FOUND, STATUS_OK
+from gosmart_dictionary_service.service.DicomDictionaryService import DicomDictionaryService
 from gosmart_dictionary_service.service.llm_config_service import LLMConfigService
 from gosmart_dictionary_service.service.system_service import SystemService
 from tests.unit.test_dicom_ingestor import write_synthetic_dicom_seed_dir
@@ -111,6 +113,49 @@ def test_phase2_dicom_ingestion_pipeline_live_neo4j(tmp_path: Path) -> None:
             assert elem_count == 3
             assert conf_count == 2
             assert uses_count == 4
+
+            async def _verify_dictionary_service() -> None:
+                dictionary_service = DicomDictionaryService(neo4j=client, settings=settings)
+                try:
+                    healthy = await dictionary_service.get_health(test_id=PHASE2_INTEGRATION_TEST_ID)
+                    assert healthy.available is True
+                    assert healthy.dictionary_version == "unknown"
+                    assert healthy.detail is None
+
+                    empty = await dictionary_service.get_health(test_id=f"{PHASE2_INTEGRATION_TEST_ID}_empty")
+                    assert empty.available is False
+                    assert empty.dictionary_version == "unknown"
+                    assert empty.detail is not None
+
+                    by_uid = await dictionary_service.get_ciod_specification(
+                        "1.2.840.10008.5.1.4.1.1.2",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert by_uid.status == STATUS_OK, by_uid.message
+                    assert by_uid.value is not None
+                    assert by_uid.value.ciod_id == "ct-image"
+                    assert by_uid.value.ciod_name == "CT Image"
+                    assert {m.module_id for m in by_uid.value.modules} == {"patient", "image-plane"}
+                    assert [fgm.macro_id for fgm in by_uid.value.func_group_macros] == ["pixel-measures"]
+                    assert by_uid.value.func_group_macros[0].scope == "Multi-frame"
+
+                    by_name = await dictionary_service.get_ciod_specification(
+                        "ct image",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert by_name.status == STATUS_OK, by_name.message
+                    assert by_name.value == by_uid.value
+
+                    missing = await dictionary_service.get_ciod_specification(
+                        "1.2.840.10008.5.1.4.1.1.99999",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert missing.status == STATUS_NOT_FOUND
+                    assert missing.value is None
+                finally:
+                    await client.close_current_loop_driver()
+
+            asyncio.run(_verify_dictionary_service())
         finally:
             ingest_actor.stop()
     finally:

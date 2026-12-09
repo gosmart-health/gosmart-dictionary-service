@@ -270,12 +270,12 @@ Example MCP client configuration (Streamable HTTP or local `stdio`):
   - Health endpoint: <http://127.0.0.1:8081/api/v1/health>
   - Auth & API Keys: `/api/v1/auth/register`, `/api/v1/auth/verify-email`, `/api/v1/auth/login`, `/api/v1/auth/me`, `/api/v1/auth/keys`
   - AI Chat: `POST /api/v1/chat` (supports `scope` = `auto` | `clinical` | `dicom`, `include_related`, NLU routing metadata, warnings, drill-down citations, `quota` metadata, and `X-RateLimit-*` / `429 Retry-After` headers; authenticated via session cookie, JWT Bearer token, or `X-API-Key`)
-  - DICOM Dictionary *(endpoint stubs returning HTTP `501`, shared `models.dictionary` contracts, optional auth via `X-API-Key` / Bearer JWT / cookie)*:
-    - `GET /api/v1/dicom/health` (`DictionaryServiceStatus`)
-    - `GET /api/v1/dicom/ciods/{sop_class_uid}` (`CiodSpecification`)
-    - `GET /api/v1/dicom/containers/{container_id}/elements` (`list[ElementRequirementSpec]`)
-    - `GET /api/v1/dicom/elements/{tag}` (`ElementDictionaryEntry`)
-    - `GET /api/v1/dicom/context-groups/{cid}` (`ContextGroupSpecification`)
+  - DICOM Dictionary *(shared `models.dictionary` contracts, optional auth via `X-API-Key` / Bearer JWT / cookie)*:
+    - `GET /api/v1/dicom/health` (`DictionaryServiceStatus` — verifies Neo4j node count `> 0` across all 7 DICOM node labels)
+    - `GET /api/v1/dicom/ciods/{sop_class_uid}` (`CiodSpecification` — resolves a SOP Class UID or case-insensitive `DicomCIOD` name/regex to its Composite IOD, Modules, and Functional Group Macros via Neo4j)
+    - `GET /api/v1/dicom/containers/{container_id}/elements` (`list[ElementRequirementSpec]`, HTTP `501` stub)
+    - `GET /api/v1/dicom/elements/{tag}` (`ElementDictionaryEntry`, HTTP `501` stub)
+    - `GET /api/v1/dicom/context-groups/{cid}` (`ContextGroupSpecification`, HTTP `501` stub)
   - MCP Streamable HTTP: `POST /mcp` (and `/mcp/`)
   - MCP SSE: `GET /mcp-sse/sse` & `POST /mcp-sse/messages/`
 

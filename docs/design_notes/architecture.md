@@ -390,13 +390,13 @@ To guarantee **zero hallucinated codes** while aiding cross-domain discovery acr
 
 #### DICOM Dictionary API (`/api/v1/dicom` — `models.dictionary` contracts, optional auth)
 
-Endpoint stubs servicing `gosmart-dicom-compliance-kit` (`HttpDictionaryClient`), declaring shared `models.dictionary` response models from `gosmart-models` (`HTTP 501 Not Implemented` until Neo4j queries are wired; optional auth via `X-API-Key`, Bearer JWT, or session cookie):
+Endpoints servicing `gosmart-dicom-compliance-kit` (`HttpDictionaryClient`), declaring shared `models.dictionary` response models from `gosmart-models` (optional auth via `X-API-Key`, Bearer JWT, or session cookie):
 
-- `GET /api/v1/dicom/health` — Returns `DictionaryServiceStatus` (DICOM dictionary availability and active edition metadata).
-- `GET /api/v1/dicom/ciods/{sop_class_uid}` — Returns `CiodSpecification` (Composite IOD, Modules, and Functional Group Macros for a SOP Class UID).
-- `GET /api/v1/dicom/containers/{container_id}/elements` — Returns `list[ElementRequirementSpec]` (attribute requirement rules for a Module or Macro container).
-- `GET /api/v1/dicom/elements/{tag}` — Returns `ElementDictionaryEntry` (normative PS3.6 metadata and PS3.15 confidentiality flags for a tag).
-- `GET /api/v1/dicom/context-groups/{cid}` — Returns `ContextGroupSpecification` (normative PS3.16 coded concepts and extensibility for a CID).
+- `GET /api/v1/dicom/health` — Returns `DictionaryServiceStatus` (verifies Neo4j node count `> 0` across all 7 DICOM labels via `DicomDictionaryService.get_health()`).
+- `GET /api/v1/dicom/ciods/{sop_class_uid}` — Returns `CiodSpecification` (resolves a SOP Class UID or case-insensitive `DicomCIOD` name/regex to its Composite IOD, Modules, and Functional Group Macros via `DicomDictionaryService.get_ciod_specification()`).
+- `GET /api/v1/dicom/containers/{container_id}/elements` — Returns `list[ElementRequirementSpec]` (attribute requirement rules for a Module or Macro container; currently `HTTP 501` stub).
+- `GET /api/v1/dicom/elements/{tag}` — Returns `ElementDictionaryEntry` (normative PS3.6 metadata and PS3.15 confidentiality flags for a tag; currently `HTTP 501` stub).
+- `GET /api/v1/dicom/context-groups/{cid}` — Returns `ContextGroupSpecification` (normative PS3.16 coded concepts and extensibility for a CID; currently `HTTP 501` stub).
 
 #### Terminology Dictionary API (`/api/v1/dictionary` — requires `X-API-Key`)
 

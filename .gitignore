@@ -233,3 +233,6 @@ tmp/
 
 ImplementationPlan.md
 
+
+# JetBrains HTTP Client private environment (holds secrets such as API keys)
+http-client.private.env.json
