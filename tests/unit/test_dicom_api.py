@@ -1,4 +1,4 @@
-"""Unit tests for the DICOM dictionary REST API v1 endpoint stubs."""
+"""Unit tests for the DICOM dictionary REST API v1 endpoints."""
 
 from __future__ import annotations
 
@@ -25,23 +25,7 @@ from gosmart_dictionary_service.service.DicomDictionaryService import DicomDicti
 from gosmart_dictionary_service.service.user_service import UserService
 
 
-@pytest.mark.parametrize(
-    ("path", "expected_method"),
-    [
-        ("/api/v1/dicom/containers/patient/elements", "get_container_elements"),
-        ("/api/v1/dicom/elements/00180050", "get_element_dictionary_entry"),
-        ("/api/v1/dicom/context-groups/29", "get_context_group"),
-    ],
-)
-def test_dicom_stub_endpoints_return_501(client: TestClient, path: str, expected_method: str) -> None:
-    response = client.get(path)
-    assert response.status_code == 501
-    payload = response.json()
-    assert "not yet implemented" in payload["detail"].lower()
-    assert expected_method in payload["detail"]
-
-
-def test_dicom_endpoints_delegate_404_and_200_to_service(
+def test_dicom_endpoints_delegate_status_codes_and_payloads_to_service(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -73,7 +57,7 @@ def test_dicom_endpoints_delegate_404_and_200_to_service(
     assert degraded_resp.json()["available"] is False
     assert "DicomCIOD" in degraded_resp.json()["detail"]
 
-    # Not-found results map to 404 Not Found
+    # Not-found results map to 404 Not Found across all 4 lookup endpoints
     monkeypatch.setattr(
         DicomDictionaryService,
         "get_ciod_specification",
@@ -86,18 +70,60 @@ def test_dicom_endpoints_delegate_404_and_200_to_service(
             )
         ),
     )
-    monkeypatch.setattr(DicomDictionaryService, "get_container_elements", AsyncMock(return_value=None))
-    monkeypatch.setattr(DicomDictionaryService, "get_element_dictionary_entry", AsyncMock(return_value=None))
-    monkeypatch.setattr(DicomDictionaryService, "get_context_group", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        DicomDictionaryService,
+        "get_container_elements",
+        AsyncMock(
+            return_value=Result[list[ElementRequirementSpec]](
+                status=STATUS_NOT_FOUND,
+                message="No DICOM container found for identifier 'unknown'.",
+                value_type="None",
+                value=None,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        DicomDictionaryService,
+        "get_element_dictionary_entry",
+        AsyncMock(
+            return_value=Result[ElementDictionaryEntry](
+                status=STATUS_NOT_FOUND,
+                message="No DicomElement found for tag 'FFFFFFFF'.",
+                value_type="None",
+                value=None,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        DicomDictionaryService,
+        "get_context_group",
+        AsyncMock(
+            return_value=Result[ContextGroupSpecification](
+                status=STATUS_NOT_FOUND,
+                message="No DicomContextGroup found for CID '9999'.",
+                value_type="None",
+                value=None,
+            )
+        ),
+    )
 
     not_found_ciod = client.get("/api/v1/dicom/ciods/1.2.3.4")
     assert not_found_ciod.status_code == 404
     assert "1.2.3.4" in not_found_ciod.json()["detail"]
-    assert client.get("/api/v1/dicom/containers/unknown/elements").status_code == 404
-    assert client.get("/api/v1/dicom/elements/FFFFFFFF").status_code == 404
-    assert client.get("/api/v1/dicom/context-groups/9999").status_code == 404
 
-    # Ambiguous or invalid CIOD query maps to 400 Bad Request
+    not_found_container = client.get("/api/v1/dicom/containers/unknown/elements")
+    assert not_found_container.status_code == 404
+    assert "unknown" in not_found_container.json()["detail"]
+
+    not_found_elem = client.get("/api/v1/dicom/elements/FFFFFFFF")
+    assert not_found_elem.status_code == 404
+    assert "FFFFFFFF" in not_found_elem.json()["detail"]
+
+    not_found_cg = client.get("/api/v1/dicom/context-groups/9999")
+    assert not_found_cg.status_code == 404
+    assert "9999" in not_found_cg.json()["detail"]
+
+    # Bad-request results map to 400 Bad Request
     monkeypatch.setattr(
         DicomDictionaryService,
         "get_ciod_specification",
@@ -110,9 +136,35 @@ def test_dicom_endpoints_delegate_404_and_200_to_service(
             )
         ),
     )
-    ambiguous_resp = client.get("/api/v1/dicom/ciods/CT")
-    assert ambiguous_resp.status_code == 400
-    assert "Ambiguous" in ambiguous_resp.json()["detail"]
+    monkeypatch.setattr(
+        DicomDictionaryService,
+        "get_element_dictionary_entry",
+        AsyncMock(
+            return_value=Result[ElementDictionaryEntry](
+                status=STATUS_BAD_REQUEST,
+                message="Invalid DICOM tag hex identifier: 'SliceThickness'",
+                value_type="None",
+                value=None,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        DicomDictionaryService,
+        "get_context_group",
+        AsyncMock(
+            return_value=Result[ContextGroupSpecification](
+                status=STATUS_BAD_REQUEST,
+                message="Invalid DICOM Context Group identifier 'CID !!!'.",
+                value_type="None",
+                value=None,
+            )
+        ),
+    )
+    assert client.get("/api/v1/dicom/ciods/CT").status_code == 400
+    assert client.get("/api/v1/dicom/elements/SliceThickness").status_code == 400
+    assert client.get("/api/v1/dicom/context-groups/CID%20!!!").status_code == 400
+    # Invalid container_type query parameter fails FastAPI Literal validation (422)
+    assert client.get("/api/v1/dicom/containers/image-pixel/elements?container_type=ciod").status_code == 422
 
     # Neo4j internal error maps to 500 Internal Server Error
     monkeypatch.setattr(
@@ -127,11 +179,22 @@ def test_dicom_endpoints_delegate_404_and_200_to_service(
             )
         ),
     )
-    err_resp = client.get("/api/v1/dicom/ciods/1.2.840.10008.5.1.4.1.1.2")
-    assert err_resp.status_code == 500
-    assert "Neo4j query failed" in err_resp.json()["detail"]
+    monkeypatch.setattr(
+        DicomDictionaryService,
+        "get_container_elements",
+        AsyncMock(
+            return_value=Result[list[ElementRequirementSpec]](
+                status=STATUS_INTERNAL_ERROR,
+                message="Neo4j container error",
+                value_type="None",
+                value=None,
+            )
+        ),
+    )
+    assert client.get("/api/v1/dicom/ciods/1.2.840.10008.5.1.4.1.1.2").status_code == 500
+    assert client.get("/api/v1/dicom/containers/patient/elements").status_code == 500
 
-    # Populated DTOs serialize cleanly with HTTP 200
+    # Populated DTOs serialize cleanly with HTTP 200 and forward container_type qualifier
     monkeypatch.setattr(
         DicomDictionaryService,
         "get_ciod_specification",
@@ -148,24 +211,31 @@ def test_dicom_endpoints_delegate_404_and_200_to_service(
             )
         ),
     )
-    monkeypatch.setattr(
-        DicomDictionaryService,
-        "get_container_elements",
-        AsyncMock(
-            return_value=[
-                ElementRequirementSpec(path="00180050", tag="00180050", requirement_type="2"),
-            ]
-        ),
+    container_mock = AsyncMock(
+        return_value=Result[list[ElementRequirementSpec]](
+            status=STATUS_OK,
+            message="Resolved 1 element requirement(s)",
+            value_type="list[ElementRequirementSpec]",
+            value=[
+                ElementRequirementSpec(path="pixel-measures:00180050", tag="00180050", requirement_type="2"),
+            ],
+        )
     )
+    monkeypatch.setattr(DicomDictionaryService, "get_container_elements", container_mock)
     monkeypatch.setattr(
         DicomDictionaryService,
         "get_element_dictionary_entry",
         AsyncMock(
-            return_value=ElementDictionaryEntry(
-                tag="00180050",
-                keyword="SliceThickness",
-                allowed_vrs=("DS",),
-                vm_spec="1",
+            return_value=Result[ElementDictionaryEntry](
+                status=STATUS_OK,
+                message="Resolved DicomElement 'SliceThickness'",
+                value_type="ElementDictionaryEntry",
+                value=ElementDictionaryEntry(
+                    tag="00180050",
+                    keyword="SliceThickness",
+                    allowed_vrs=("DS",),
+                    vm_spec="1",
+                ),
             )
         ),
     )
@@ -173,29 +243,57 @@ def test_dicom_endpoints_delegate_404_and_200_to_service(
         DicomDictionaryService,
         "get_context_group",
         AsyncMock(
-            return_value=ContextGroupSpecification(
-                cid="29",
-                name="Acquisition Modality",
-                is_extensible=True,
-                concepts=frozenset({("DCM", "CT")}),
+            return_value=Result[ContextGroupSpecification](
+                status=STATUS_OK,
+                message="Resolved DicomContextGroup 'CID 29'",
+                value_type="ContextGroupSpecification",
+                value=ContextGroupSpecification(
+                    cid="29",
+                    name="Acquisition Modality",
+                    is_extensible=True,
+                    concepts=frozenset({("DCM", "CT")}),
+                ),
             )
         ),
     )
 
     assert client.get("/api/v1/dicom/ciods/1.2.840.10008.5.1.4.1.1.2").json()["ciod_id"] == "ct-image"
-    assert client.get("/api/v1/dicom/containers/patient/elements").json()[0]["tag"] == "00180050"
+
+    container_resp = client.get("/api/v1/dicom/containers/image-pixel/elements?container_type=macro")
+    assert container_resp.status_code == 200
+    assert container_resp.json()[0]["tag"] == "00180050"
+    container_mock.assert_awaited_once_with("image-pixel", container_type="macro")
+
     assert client.get("/api/v1/dicom/elements/00180050").json()["keyword"] == "SliceThickness"
     assert client.get("/api/v1/dicom/context-groups/29").json()["cid"] == "29"
 
 
-def test_dicom_stub_endpoints_allow_optional_authentication(
+def test_dicom_endpoints_allow_optional_authentication(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Unrecognized or invalid credentials fall back to anonymous via get_optional_user
     monkeypatch.setattr(UserService, "authenticate_api_key", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        DicomDictionaryService,
+        "get_element_dictionary_entry",
+        AsyncMock(
+            return_value=Result[ElementDictionaryEntry](
+                status=STATUS_OK,
+                message="Resolved DicomElement 'SliceThickness'",
+                value_type="ElementDictionaryEntry",
+                value=ElementDictionaryEntry(
+                    tag="00180050",
+                    keyword="SliceThickness",
+                    allowed_vrs=("DS",),
+                    vm_spec="1",
+                ),
+            )
+        ),
+    )
     unauth_resp = client.get("/api/v1/dicom/elements/00180050", headers={"X-API-Key": "gs_dict_invalid"})
-    assert unauth_resp.status_code == 501
+    assert unauth_resp.status_code == 200
+    assert unauth_resp.json()["keyword"] == "SliceThickness"
 
     # Valid API key also passes cleanly without failing auth
     monkeypatch.setattr(
@@ -232,7 +330,7 @@ def test_dicom_stub_endpoints_allow_optional_authentication(
     assert auth_resp.json()["ciod_id"] == "ct-image"
 
 
-def test_dicom_stubs_publish_shared_models_in_openapi(client: TestClient) -> None:
+def test_dicom_endpoints_publish_shared_models_in_openapi(client: TestClient) -> None:
     response = client.get("/openapi.json")
     assert response.status_code == 200
     spec = response.json()
@@ -246,19 +344,18 @@ def test_dicom_stubs_publish_shared_models_in_openapi(client: TestClient) -> Non
     }
     assert expected_paths.issubset(spec["paths"].keys())
 
-    implemented_paths = {"/api/v1/dicom/health", "/api/v1/dicom/ciods/{sop_class_uid}"}
     for path in expected_paths:
         get_op = spec["paths"][path]["get"]
         assert "DICOM Dictionary" in get_op["tags"]
         assert "200" in get_op["responses"]
-        if path not in implemented_paths:
+        assert "501" not in get_op["responses"]
+        if path != "/api/v1/dicom/health":
+            assert "400" in get_op["responses"]
             assert "404" in get_op["responses"]
-            assert "501" in get_op["responses"]
-        else:
-            assert "501" not in get_op["responses"]
-            if path == "/api/v1/dicom/ciods/{sop_class_uid}":
-                assert "400" in get_op["responses"]
-                assert "404" in get_op["responses"]
+            assert "500" in get_op["responses"]
+
+    container_params = spec["paths"]["/api/v1/dicom/containers/{container_id}/elements"]["get"]["parameters"]
+    assert any(p["name"] == "container_type" and p["in"] == "query" for p in container_params)
 
     schemas = spec["components"]["schemas"]
     for model_name in (

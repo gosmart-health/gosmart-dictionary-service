@@ -78,6 +78,12 @@ X-API-Key: {{api_key}}
 
 ###
 
+GET {{base_url}}/api/v1/dicom/elements/00100010
+Accept: application/json
+X-API-Key: {{api_key}}
+
+###
+
 GET {{base_url}}/api/v1/dicom/context-groups/29
 Accept: application/json
 X-API-Key: {{api_key}}

@@ -152,6 +152,118 @@ def test_phase2_dicom_ingestion_pipeline_live_neo4j(tmp_path: Path) -> None:
                     )
                     assert missing.status == STATUS_NOT_FOUND
                     assert missing.value is None
+
+                    # Container elements: Module lookup + Macro fallback + explicit container_type
+                    patient_elems = await dictionary_service.get_container_elements(
+                        "patient",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert patient_elems.status == STATUS_OK, patient_elems.message
+                    assert patient_elems.value is not None
+                    assert [(e.path, e.tag, e.requirement_type.spec) for e in patient_elems.value] == [
+                        ("patient:00100010", "00100010", "2"),
+                        ("patient:002031xx", "002031XX", "3"),
+                    ]
+                    assert patient_elems.value[0].conditional_statement is None
+
+                    macro_elems = await dictionary_service.get_container_elements(
+                        "pixel-measures",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert macro_elems.status == STATUS_OK, macro_elems.message
+                    assert macro_elems.value is not None
+                    assert len(macro_elems.value) == 1
+                    assert macro_elems.value[0].tag == "00180050"
+                    assert macro_elems.value[0].requirement_type.spec == "1C"
+                    assert macro_elems.value[0].requirement_type.is_conditional is True
+                    assert macro_elems.value[0].conditional_statement == "Nominal reconstructed slice thickness, in mm."
+
+                    macro_as_module = await dictionary_service.get_container_elements(
+                        "pixel-measures",
+                        container_type="module",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert macro_as_module.status == STATUS_NOT_FOUND
+                    assert macro_as_module.value is None
+
+                    # Data Element dictionary entries: PS3.6 + PS3.15 + repeating-group fallback
+                    patient_name_elem = await dictionary_service.get_element_dictionary_entry(
+                        "(0010,0010)",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert patient_name_elem.status == STATUS_OK, patient_name_elem.message
+                    assert patient_name_elem.value is not None
+                    assert patient_name_elem.value.tag == "00100010"
+                    assert patient_name_elem.value.keyword == "PatientName"
+                    assert patient_name_elem.value.allowed_vrs == ("PN",)
+                    assert patient_name_elem.value.ps315_confidentiality_basic is True
+                    assert patient_name_elem.value.confidentiality_profile is not None
+                    assert patient_name_elem.value.confidentiality_profile.basic_profile == "Z"
+
+                    slice_elem = await dictionary_service.get_element_dictionary_entry(
+                        "00180050",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert slice_elem.status == STATUS_OK, slice_elem.message
+                    assert slice_elem.value is not None
+                    assert slice_elem.value.allowed_vrs == ("DS",)
+                    assert slice_elem.value.ps315_confidentiality_basic is False
+                    assert slice_elem.value.confidentiality_profile is None
+
+                    repeating_elem = await dictionary_service.get_element_dictionary_entry(
+                        "00203105",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert repeating_elem.status == STATUS_OK, repeating_elem.message
+                    assert repeating_elem.value is not None
+                    assert repeating_elem.value.tag == "002031XX"
+                    assert repeating_elem.value.is_retired is True
+
+                    missing_elem = await dictionary_service.get_element_dictionary_entry(
+                        "FFFFFFFF",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert missing_elem.status == STATUS_NOT_FOUND
+
+                    # Context Group: 404 when absent, 200 when test_id-scoped DicomContextGroup exists
+                    missing_cg = await dictionary_service.get_context_group(
+                        "CID 29",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert missing_cg.status == STATUS_NOT_FOUND
+
+                    with driver.session(database=settings.DB_DATABASE) as session:
+                        session.run(
+                            """
+                            MERGE (cg:DicomContextGroup {id: 'test-cg-cid-29'})
+                            SET cg.cid = '29',
+                                cg.name = 'Acquisition Modality',
+                                cg.is_extensible = true,
+                                cg.test_id = $tid
+                            MERGE (c:Concept {id: 'test-concept-dcm-ct'})
+                            SET c.vocabulary_id = 'DCM',
+                                c.code = 'CT',
+                                c.display = 'Computed Tomography',
+                                c.test_id = $tid
+                            MERGE (cg)-[r:INCLUDES_CONCEPT {id: 'test-inc-cg29-ct'}]->(c)
+                            SET r.coding_scheme_designator = 'DCM',
+                                r.code_value = 'CT',
+                                r.code_meaning = 'Computed Tomography',
+                                r.test_id = $tid
+                            """,
+                            {"tid": PHASE2_INTEGRATION_TEST_ID},
+                        )
+
+                    found_cg = await dictionary_service.get_context_group(
+                        "CID 29",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert found_cg.status == STATUS_OK, found_cg.message
+                    assert found_cg.value is not None
+                    assert found_cg.value.cid == "29"
+                    assert found_cg.value.name == "Acquisition Modality"
+                    assert found_cg.value.is_extensible is True
+                    assert found_cg.value.concepts == frozenset({("DCM", "CT")})
                 finally:
                     await client.close_current_loop_driver()
 

@@ -273,9 +273,9 @@ Example MCP client configuration (Streamable HTTP or local `stdio`):
   - DICOM Dictionary *(shared `models.dictionary` contracts, optional auth via `X-API-Key` / Bearer JWT / cookie)*:
     - `GET /api/v1/dicom/health` (`DictionaryServiceStatus` — verifies Neo4j node count `> 0` across all 7 DICOM node labels)
     - `GET /api/v1/dicom/ciods/{sop_class_uid}` (`CiodSpecification` — resolves a SOP Class UID or case-insensitive `DicomCIOD` name/regex to its Composite IOD, Modules, and Functional Group Macros via Neo4j)
-    - `GET /api/v1/dicom/containers/{container_id}/elements` (`list[ElementRequirementSpec]`, HTTP `501` stub)
-    - `GET /api/v1/dicom/elements/{tag}` (`ElementDictionaryEntry`, HTTP `501` stub)
-    - `GET /api/v1/dicom/context-groups/{cid}` (`ContextGroupSpecification`, HTTP `501` stub)
+    - `GET /api/v1/dicom/containers/{container_id}/elements` (`list[ElementRequirementSpec]` — returns attribute requirement rules for a `DicomModule` or `DicomMacro` container; supports optional `?container_type=module|macro` qualifier)
+    - `GET /api/v1/dicom/elements/{tag}` (`ElementDictionaryEntry` — returns normative PS3.6 Data Element metadata and PS3.15 confidentiality profile flags for a tag, including repeating-group resolution)
+    - `GET /api/v1/dicom/context-groups/{cid}` (`ContextGroupSpecification` — queries `DicomContextGroup` and `[:INCLUDES_CONCEPT]` concepts by CID; returns HTTP `404` when a CID is not yet ingested)
   - MCP Streamable HTTP: `POST /mcp` (and `/mcp/`)
   - MCP SSE: `GET /mcp-sse/sse` & `POST /mcp-sse/messages/`
 

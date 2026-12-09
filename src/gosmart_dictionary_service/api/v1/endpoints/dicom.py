@@ -1,10 +1,10 @@
-"""REST API endpoint stubs for DICOM dictionary specification lookups."""
+"""REST API endpoints for DICOM dictionary specification lookups."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Path, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from models.dictionary import (
     CiodSpecification,
     ContextGroupSpecification,
@@ -18,23 +18,11 @@ from gosmart_dictionary_service.model.result import (
     STATUS_BAD_REQUEST,
     STATUS_NOT_FOUND,
     STATUS_OK,
+    Result,
 )
 from gosmart_dictionary_service.service.DicomDictionaryService import dicom_dictionary_service
 
 router = APIRouter(prefix="/dicom", tags=["DICOM Dictionary"])
-
-_STUB_ONLY_RESPONSES: Dict[int | str, Dict[str, Any]] = {
-    status.HTTP_501_NOT_IMPLEMENTED: {
-        "description": "DICOM dictionary endpoint stub is not yet implemented",
-    },
-}
-
-_RESOURCE_OPENAPI_RESPONSES: Dict[int | str, Dict[str, Any]] = {
-    status.HTTP_404_NOT_FOUND: {
-        "description": "Requested DICOM specification resource was not found",
-    },
-    **_STUB_ONLY_RESPONSES,
-}
 
 _CIOD_OPENAPI_RESPONSES: Dict[int | str, Dict[str, Any]] = {
     status.HTTP_400_BAD_REQUEST: {
@@ -47,6 +35,38 @@ _CIOD_OPENAPI_RESPONSES: Dict[int | str, Dict[str, Any]] = {
         "description": "Unexpected Neo4j query failure while resolving CIOD specification",
     },
 }
+
+_RESOURCE_OPENAPI_RESPONSES: Dict[int | str, Dict[str, Any]] = {
+    status.HTTP_400_BAD_REQUEST: {
+        "description": "Invalid DICOM specification query parameter",
+    },
+    status.HTTP_404_NOT_FOUND: {
+        "description": "Requested DICOM specification resource was not found",
+    },
+    status.HTTP_500_INTERNAL_SERVER_ERROR: {
+        "description": "Unexpected Neo4j query failure while resolving DICOM specification",
+    },
+}
+
+
+def _unwrap_result[T](result: Result[Optional[T]]) -> T:
+    """Translate a service ``Result`` envelope into a FastAPI payload or ``HTTPException``."""
+    if result.status == STATUS_OK and result.value is not None:
+        return result.value
+    if result.status == STATUS_NOT_FOUND or (result.status == STATUS_OK and result.value is None):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=result.message,
+        )
+    if result.status == STATUS_BAD_REQUEST:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=result.message,
+        )
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail=result.message,
+    )
 
 
 @router.get(
@@ -73,23 +93,7 @@ async def get_ciod_specification(
     _current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ) -> CiodSpecification:
     """Resolve a SOP Class UID or DicomCIOD name to its Composite IOD, Modules, and Functional Group Macros."""
-    result = await dicom_dictionary_service.get_ciod_specification(sop_class_uid)
-    if result.status == STATUS_OK and result.value is not None:
-        return result.value
-    if result.status == STATUS_NOT_FOUND or (result.status == STATUS_OK and result.value is None):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=result.message,
-        )
-    if result.status == STATUS_BAD_REQUEST:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=result.message,
-        )
-    raise HTTPException(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        detail=result.message,
-    )
+    return _unwrap_result(await dicom_dictionary_service.get_ciod_specification(sop_class_uid))
 
 
 @router.get(
@@ -100,24 +104,24 @@ async def get_ciod_specification(
 async def get_container_elements(
     container_id: str = Path(
         ...,
-        description="DICOM Module or Macro container identifier (e.g. 'patient', 'ct-image')",
+        description="DICOM Module or Macro container identifier (e.g. 'patient', 'image-pixel', 'pixel-measures')",
+    ),
+    container_type: Optional[Literal["module", "macro"]] = Query(
+        default=None,
+        description=(
+            "Optional container kind qualifier ('module' or 'macro'). "
+            "When omitted, resolves DicomModule first and falls back to DicomMacro."
+        ),
     ),
     _current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ) -> list[ElementRequirementSpec]:
     """Return attribute requirement rules for a DICOM Module or Macro container."""
-    try:
-        result = await dicom_dictionary_service.get_container_elements(container_id)
-    except NotImplementedError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail=str(exc),
-        ) from exc
-    if result is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"DICOM container '{container_id}' not found.",
+    return _unwrap_result(
+        await dicom_dictionary_service.get_container_elements(
+            container_id,
+            container_type=container_type,
         )
-    return result
+    )
 
 
 @router.get(
@@ -133,19 +137,7 @@ async def get_element_dictionary_entry(
     _current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ) -> ElementDictionaryEntry:
     """Return normative PS3.6 Data Element metadata and PS3.15 confidentiality flags for a tag."""
-    try:
-        result = await dicom_dictionary_service.get_element_dictionary_entry(tag)
-    except NotImplementedError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail=str(exc),
-        ) from exc
-    if result is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"DICOM Data Element '{tag}' not found.",
-        )
-    return result
+    return _unwrap_result(await dicom_dictionary_service.get_element_dictionary_entry(tag))
 
 
 @router.get(
@@ -161,16 +153,4 @@ async def get_context_group(
     _current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ) -> ContextGroupSpecification:
     """Return normative PS3.16 coded concepts and extensibility for a Context Group (CID)."""
-    try:
-        result = await dicom_dictionary_service.get_context_group(cid)
-    except NotImplementedError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail=str(exc),
-        ) from exc
-    if result is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"DICOM Context Group '{cid}' not found.",
-        )
-    return result
+    return _unwrap_result(await dicom_dictionary_service.get_context_group(cid))

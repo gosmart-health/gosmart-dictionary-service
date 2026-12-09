@@ -39,6 +39,7 @@ TEST_CLEANUP_LABELS: Tuple[str, ...] = (
     "DicomSOPClass",
     "DicomConfidentialityProfile",
     "DicomStandardReference",
+    "DicomContextGroup",
     "LLM_Config",
     "Group",
     "System",
