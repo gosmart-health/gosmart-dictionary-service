@@ -16,7 +16,7 @@ and Genkit-powered LLM flows for terminology resolution and enrichment.
 | Logging     | [`structlog`](https://www.structlog.org/) + 7-day rotating JSON file logs |
 | LLM flows   | [`genkit`](https://python.api.genkit.dev/) (`genkit-ollama`, `genkit-google-genai`) |
 | NLU         | `gosmart-clinical-nlu` (spaCy `textcat` + `entity_ruler` intent plugin + Genkit query expansion) |
-| Models      | `gosmart-models` (`models.dictionary` shared Pydantic v2 REST contracts via peer `../gosmart-models/python`) |
+| Models      | [`gosmart-models`](https://github.com/gosmart-health/gosmart-models) (`models.dictionary` shared Pydantic v2 REST contracts) |
 | Graph store | [`neo4j`](https://neo4j.com/docs/python-manual/current/)         |
 | Concurrency | [`pykka`](https://pykka.readthedocs.io/) (Actor Model)           |
 | Docs site   | [`zensical`](https://zensical.org/) (`docs` dependency group)    |
@@ -26,7 +26,6 @@ and Genkit-powered LLM flows for terminology resolution and enrichment.
 - Python 3.14 (pinned in [`.python-version`](./.python-version))
 - [uv](https://docs.astral.sh/uv/)
 - Neo4j `2026.09+` (Cypher 25 native `SEARCH` clause for Lucene full-text index queries)
-- Peer checkout of [`gosmart-models`](https://github.com/gosmart-health/gosmart-models) at `../gosmart-models` (required by `[tool.uv.sources]` in [`pyproject.toml`](./pyproject.toml) for shared `models.dictionary` API contracts)
 
 ## Project layout
 
@@ -130,9 +129,6 @@ Configuration is loaded from `.env` (and environment variables prefixed with `GO
 ## Getting started
 
 ```bash
-# Ensure sibling gosmart-models repo is checked out beside this repository
-# (expected at ../gosmart-models)
-
 # Install runtime + dev + docs dependencies
 uv sync --all-groups
 

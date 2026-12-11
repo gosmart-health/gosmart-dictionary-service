@@ -75,4 +75,4 @@ known-first-party = ["gosmart_dictionary_service", "tests"]
 
 [tool.uv.sources]
 gosmart-clinical-nlu = { git = "https://github.com/gosmart-health/gosmart-clinical-nlu.git", rev = "main" }
-gosmart-models = { path = "../gosmart-models/python", editable = true }
+gosmart-models = { git = "https://github.com/gosmart-health/gosmart-models.git", rev = "main", subdirectory = "python" }

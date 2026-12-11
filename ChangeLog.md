@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **DICOM Standard Knowledge API (#17, #19)**:
+  - Added versioned DICOM dictionary endpoints under `/api/v1/dicom` (`GET /api/v1/dicom/health`, `GET /api/v1/dicom/ciods/{sop_class_uid}`, `GET /api/v1/dicom/containers/{container_id}/elements`, `GET /api/v1/dicom/elements/{tag}`, `GET /api/v1/dicom/context-groups/{cid}`) backed by `DicomDictionaryService` and shared `models.dictionary` contracts from `gosmart-models`.
+  - Projected PS3.3 defining module references (`defining_modules`) from `USES_ELEMENT` relationships into `/api/v1/dicom/elements/{tag}` responses with deterministic deduplication and sorting (#19).
+  - Added `DicomContextGroup` Neo4j schema constraints/indexes (`dicom_schema.cypher`), `Neo4jClient.read_transaction`, `STATUS_NOT_FOUND`, and REST client live verification files (`tests/rest-client-live/`).
+  - Added comprehensive unit test coverage (`tests/unit/test_dicom_api.py`, `tests/unit/test_dicom_dictionary_service.py`) and Neo4j integration test coverage (`tests/integration/test_dicom_pipeline_neo4j.py`).
+
+### Changed
+- **Neo4j Local Docker & Auth Configuration**:
+  - Required Neo4j password authentication across `neo4j-local-docker/docker-compose-small.yaml`, `docker-compose-16G.yaml`, and `docker-compose-32G.yaml` (renamed from `docker-compose.yaml`) with `neo4j-local-docker/.gitignore`.
+  - Re-tuned heap and pagecache sizes in `neo4j-local-docker/docker-compose-16G.yaml` for dedicated 16 GB RAM hosts.
+- **Packaging**:
+  - Configured `gosmart-models` in `pyproject.toml` (`[tool.uv.sources]`) to resolve from the public `gosmart-health/gosmart-models` GitHub repository (`subdirectory = "python"`).
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

@@ -9,14 +9,10 @@ description: Install, run, ingest, and test the Gosmart.Health Dictionary Servic
 
 - Python 3.14 (pinned in `.python-version`)
 - [uv](https://docs.astral.sh/uv/)
-- Peer checkout of [`gosmart-models`](https://github.com/gosmart-health/gosmart-models) at `../gosmart-models` (used as an editable `uv` dependency for shared `models.dictionary` API contracts)
 
 ## Installation
 
 ```bash
-# Ensure sibling gosmart-models repo is checked out beside gosmart-dictionary-service
-# (expected at ../gosmart-models)
-
 # Install runtime + dev + docs dependencies
 uv sync --all-groups
 ```
