@@ -307,7 +307,7 @@ def test_dicom_endpoints_allow_optional_authentication(
     assert unauth_resp.status_code == 200
     assert unauth_resp.json()["keyword"] == "SliceThickness"
 
-    # Valid API key also passes cleanly without failing auth
+    # Valid API key also passes cleanly without failing auth or hitting Neo4j
     monkeypatch.setattr(
         UserService,
         "authenticate_api_key",
@@ -318,8 +318,14 @@ def test_dicom_endpoints_allow_optional_authentication(
                 "email_verified": True,
                 "tier": "PUBLIC",
                 "limit_rate_per_5h": 100,
+                "limit_reset_epoch": 9999999999,
             }
         ),
+    )
+    monkeypatch.setattr(
+        UserService,
+        "ensure_user_quota_refilled",
+        AsyncMock(side_effect=lambda user, **_kw: user),
     )
     monkeypatch.setattr(
         DicomDictionaryService,
