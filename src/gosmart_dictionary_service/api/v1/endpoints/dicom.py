@@ -136,7 +136,7 @@ async def get_element_dictionary_entry(
     ),
     _current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ) -> ElementDictionaryEntry:
-    """Return normative PS3.6 Data Element metadata and PS3.15 confidentiality flags for a tag."""
+    """Return normative PS3.6 Data Element metadata, PS3.3 defining modules, and PS3.15 confidentiality flags."""
     return _unwrap_result(await dicom_dictionary_service.get_element_dictionary_entry(tag))
 
 

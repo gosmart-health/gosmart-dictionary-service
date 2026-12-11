@@ -10,6 +10,7 @@ from models.dictionary import (
     CiodSpecification,
     ConfidentialityProfileSpec,
     ContextGroupSpecification,
+    DefiningModuleRef,
     DictionaryServiceStatus,
     ElementDictionaryEntry,
     ElementRequirementSpec,
@@ -202,6 +203,10 @@ WHERE (($test_id IS NULL AND e.test_id IS NULL) OR ($test_id IS NOT NULL AND e.t
 OPTIONAL MATCH (e)-[hcp:HAS_CONFIDENTIALITY_PROFILE]->(cp:DicomConfidentialityProfile)
 WHERE (($test_id IS NULL AND hcp.test_id IS NULL) OR ($test_id IS NOT NULL AND hcp.test_id = $test_id))
   AND (($test_id IS NULL AND cp.test_id IS NULL) OR ($test_id IS NOT NULL AND cp.test_id = $test_id))
+WITH e, cp
+OPTIONAL MATCH (m:DicomModule)-[u:USES_ELEMENT]->(e)
+WHERE (($test_id IS NULL AND u.test_id IS NULL) OR ($test_id IS NOT NULL AND u.test_id = $test_id))
+  AND (($test_id IS NULL AND m.test_id IS NULL) OR ($test_id IS NOT NULL AND m.test_id = $test_id))
 RETURN e.tag_hex AS tag_hex,
        e.tag AS tag,
        e.keyword AS keyword,
@@ -226,7 +231,12 @@ RETURN e.tag_hex AS tag_hex,
            rtn_pat_chars_opt: cp.rtn_pat_chars_opt,
            rtn_safe_priv_opt: cp.rtn_safe_priv_opt,
            rtn_uids_opt: cp.rtn_uids_opt
-       } END AS confidentiality_profile
+       } END AS confidentiality_profile,
+       collect(DISTINCT CASE WHEN m IS NOT NULL THEN {
+           module_id: m.module_id,
+           module_name: m.name,
+           is_retired: coalesce(m.is_retired, false)
+       } END) AS defining_modules
 LIMIT 1
 """
 
@@ -237,6 +247,10 @@ WHERE (($test_id IS NULL AND e.test_id IS NULL) OR ($test_id IS NOT NULL AND e.t
 OPTIONAL MATCH (e)-[hcp:HAS_CONFIDENTIALITY_PROFILE]->(cp:DicomConfidentialityProfile)
 WHERE (($test_id IS NULL AND hcp.test_id IS NULL) OR ($test_id IS NOT NULL AND hcp.test_id = $test_id))
   AND (($test_id IS NULL AND cp.test_id IS NULL) OR ($test_id IS NOT NULL AND cp.test_id = $test_id))
+WITH e, cp
+OPTIONAL MATCH (m:DicomModule)-[u:USES_ELEMENT]->(e)
+WHERE (($test_id IS NULL AND u.test_id IS NULL) OR ($test_id IS NOT NULL AND u.test_id = $test_id))
+  AND (($test_id IS NULL AND m.test_id IS NULL) OR ($test_id IS NOT NULL AND m.test_id = $test_id))
 RETURN e.tag_hex AS tag_hex,
        e.tag AS tag,
        e.keyword AS keyword,
@@ -261,7 +275,12 @@ RETURN e.tag_hex AS tag_hex,
            rtn_pat_chars_opt: cp.rtn_pat_chars_opt,
            rtn_safe_priv_opt: cp.rtn_safe_priv_opt,
            rtn_uids_opt: cp.rtn_uids_opt
-       } END AS confidentiality_profile
+       } END AS confidentiality_profile,
+       collect(DISTINCT CASE WHEN m IS NOT NULL THEN {
+           module_id: m.module_id,
+           module_name: m.name,
+           is_retired: coalesce(m.is_retired, false)
+       } END) AS defining_modules
 """
 
 _FETCH_CONFIDENTIALITY_PROFILE_BY_ATTR_ID_QUERY: LiteralString = """
@@ -449,6 +468,35 @@ def _build_confidentiality_profile(
     )
 
 
+def _build_defining_modules(
+    raw_modules: Sequence[dict[str, Any]] | None,
+) -> tuple[DefiningModuleRef, ...]:
+    """Construct deterministically sorted, deduplicated ``DefiningModuleRef`` items from Neo4j rows."""
+    by_id: dict[str, DefiningModuleRef] = {}
+    for item in raw_modules or ():
+        if not isinstance(item, dict):
+            continue
+        module_id = _optional_nonempty_str(item.get("module_id"))
+        if not module_id:
+            continue
+        module_name = _optional_nonempty_str(item.get("module_name")) or module_id
+        is_retired = bool(item.get("is_retired"))
+        existing = by_id.get(module_id)
+        if existing is None:
+            by_id[module_id] = DefiningModuleRef(
+                module_id=module_id,
+                module_name=module_name,
+                is_retired=is_retired,
+            )
+        elif is_retired and not existing.is_retired:
+            by_id[module_id] = DefiningModuleRef(
+                module_id=existing.module_id,
+                module_name=existing.module_name,
+                is_retired=True,
+            )
+    return tuple(by_id[key] for key in sorted(by_id))
+
+
 def _build_element_dictionary_entry(
     row: dict[str, Any],
     *,
@@ -461,6 +509,12 @@ def _build_element_dictionary_entry(
     )
     raw_profile = row.get("confidentiality_profile") or profile_override
     conf_profile = _build_confidentiality_profile(raw_profile if isinstance(raw_profile, dict) else None)
+    raw_defining_modules = row.get("defining_modules")
+    defining_modules = _build_defining_modules(
+        raw_defining_modules
+        if isinstance(raw_defining_modules, Sequence) and not isinstance(raw_defining_modules, str)
+        else None
+    )
     return ElementDictionaryEntry(
         tag=tag_hex,
         formatted_tag=formatted_tag,
@@ -472,6 +526,7 @@ def _build_element_dictionary_entry(
         description=_optional_nonempty_str(row.get("description")),
         ps315_confidentiality_basic=bool(conf_profile is not None and conf_profile.basic_profile),
         confidentiality_profile=conf_profile,
+        defining_modules=defining_modules,
     )
 
 
@@ -924,7 +979,7 @@ class DicomDictionaryService:
         *,
         test_id: Optional[str] = None,
     ) -> Result[Optional[ElementDictionaryEntry]]:
-        """Return normative PS3.6 Data Element metadata and PS3.15 confidentiality flags for a tag."""
+        """Return normative PS3.6 Data Element metadata, PS3.3 defining modules, and PS3.15 confidentiality flags."""
         raw_tag = (tag or "").strip()
         if not raw_tag:
             return Result[Optional[ElementDictionaryEntry]](

@@ -13,6 +13,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from models.dictionary import DefiningModuleRef
 
 from gosmart_dictionary_service.actor.dicom_ingestion_actor import DicomIngestionActor
 from gosmart_dictionary_service.core.config import get_settings
@@ -186,7 +187,7 @@ def test_phase2_dicom_ingestion_pipeline_live_neo4j(tmp_path: Path) -> None:
                     assert macro_as_module.status == STATUS_NOT_FOUND
                     assert macro_as_module.value is None
 
-                    # Data Element dictionary entries: PS3.6 + PS3.15 + repeating-group fallback
+                    # Data Element dictionary entries: PS3.6 + PS3.3 defining modules + PS3.15 + repeating-group
                     patient_name_elem = await dictionary_service.get_element_dictionary_entry(
                         "(0010,0010)",
                         test_id=PHASE2_INTEGRATION_TEST_ID,
@@ -199,6 +200,9 @@ def test_phase2_dicom_ingestion_pipeline_live_neo4j(tmp_path: Path) -> None:
                     assert patient_name_elem.value.ps315_confidentiality_basic is True
                     assert patient_name_elem.value.confidentiality_profile is not None
                     assert patient_name_elem.value.confidentiality_profile.basic_profile == "Z"
+                    assert patient_name_elem.value.defining_modules == (
+                        DefiningModuleRef(module_id="patient", module_name="Patient", is_retired=False),
+                    )
 
                     slice_elem = await dictionary_service.get_element_dictionary_entry(
                         "00180050",
@@ -209,6 +213,10 @@ def test_phase2_dicom_ingestion_pipeline_live_neo4j(tmp_path: Path) -> None:
                     assert slice_elem.value.allowed_vrs == ("DS",)
                     assert slice_elem.value.ps315_confidentiality_basic is False
                     assert slice_elem.value.confidentiality_profile is None
+                    # Only DicomModule ('image-plane') is projected; DicomMacro ('pixel-measures') is excluded
+                    assert slice_elem.value.defining_modules == (
+                        DefiningModuleRef(module_id="image-plane", module_name="Image Plane", is_retired=False),
+                    )
 
                     repeating_elem = await dictionary_service.get_element_dictionary_entry(
                         "00203105",
@@ -218,6 +226,46 @@ def test_phase2_dicom_ingestion_pipeline_live_neo4j(tmp_path: Path) -> None:
                     assert repeating_elem.value is not None
                     assert repeating_elem.value.tag == "002031XX"
                     assert repeating_elem.value.is_retired is True
+                    assert repeating_elem.value.defining_modules == (
+                        DefiningModuleRef(module_id="patient", module_name="Patient", is_retired=False),
+                    )
+
+                    # Verify coalesce(m.is_retired, false) honors explicit is_retired=true and deduplicates edges
+                    with driver.session(database=settings.DB_DATABASE) as session:
+                        session.run(
+                            """
+                            MATCH (e:DicomElement {tag_hex: '00180050', test_id: $tid})
+                            MERGE (m:DicomModule {id: 'test-retired-legacy-plane'})
+                            SET m.module_id = 'retired-legacy-plane',
+                                m.name = 'Retired Legacy Plane',
+                                m.is_retired = true,
+                                m.test_id = $tid
+                            MERGE (m)-[r1:USES_ELEMENT {id: 'test-retired-uses-1'}]->(e)
+                            SET r1.path = 'retired-legacy-plane:00180050',
+                                r1.tag = '(0018,0050)',
+                                r1.test_id = $tid
+                            MERGE (m)-[r2:USES_ELEMENT {id: 'test-retired-uses-2'}]->(e)
+                            SET r2.path = 'retired-legacy-plane:00081115:00180050',
+                                r2.tag = '(0018,0050)',
+                                r2.test_id = $tid
+                            """,
+                            {"tid": PHASE2_INTEGRATION_TEST_ID},
+                        )
+
+                    slice_elem_with_retired = await dictionary_service.get_element_dictionary_entry(
+                        "00180050",
+                        test_id=PHASE2_INTEGRATION_TEST_ID,
+                    )
+                    assert slice_elem_with_retired.status == STATUS_OK, slice_elem_with_retired.message
+                    assert slice_elem_with_retired.value is not None
+                    assert slice_elem_with_retired.value.defining_modules == (
+                        DefiningModuleRef(module_id="image-plane", module_name="Image Plane", is_retired=False),
+                        DefiningModuleRef(
+                            module_id="retired-legacy-plane",
+                            module_name="Retired Legacy Plane",
+                            is_retired=True,
+                        ),
+                    )
 
                     missing_elem = await dictionary_service.get_element_dictionary_entry(
                         "FFFFFFFF",

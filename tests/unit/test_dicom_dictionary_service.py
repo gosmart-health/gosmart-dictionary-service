@@ -6,7 +6,7 @@ from typing import Any, Awaitable, Callable
 from unittest.mock import AsyncMock
 
 import pytest
-from models.dictionary import module_usage
+from models.dictionary import DefiningModuleRef, module_usage
 
 from gosmart_dictionary_service.core.config import Settings
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
@@ -20,6 +20,7 @@ from gosmart_dictionary_service.service import DicomDictionaryService, dicom_dic
 from gosmart_dictionary_service.service.DicomDictionaryService import (
     _REQUIRED_DICOM_NODE_LABELS,
     _build_case_insensitive_cypher_regex,
+    _build_defining_modules,
     _build_node_count_query,
     _is_dicom_uid,
     _matches_repeating_tag,
@@ -662,6 +663,10 @@ async def test_get_element_dictionary_entry_exact_and_confidentiality_profile() 
             "rtn_safe_priv_opt": None,
             "rtn_uids_opt": None,
         },
+        "defining_modules": [
+            {"module_id": "patient-summary", "module_name": "Patient Summary", "is_retired": True},
+            {"module_id": "patient", "module_name": "Patient", "is_retired": False},
+        ],
     }
     fake_tx = _FakeAsyncTx(batches=[[element_row]])
     svc = DicomDictionaryService(neo4j=_FakeReadNeo4jClient(fake_tx), settings=make_test_settings(DEV_MODE=True))
@@ -683,9 +688,18 @@ async def test_get_element_dictionary_entry_exact_and_confidentiality_profile() 
     assert res.value.confidentiality_profile.basic_profile == "Z"
     assert res.value.confidentiality_profile.rtn_pat_chars_opt == "K"
     assert res.value.confidentiality_profile.std_comp_iod is True
+    assert res.value.defining_modules == (
+        DefiningModuleRef(module_id="patient", module_name="Patient", is_retired=False),
+        DefiningModuleRef(module_id="patient-summary", module_name="Patient Summary", is_retired=True),
+    )
 
     assert len(fake_tx.executed_queries) == 1
-    assert fake_tx.executed_queries[0][1] == {"tag_hex": "00100010", "test_id": "test_elem"}
+    query, params = fake_tx.executed_queries[0]
+    assert "(m:DicomModule)-[u:USES_ELEMENT]->(e)" in query
+    assert "coalesce(m.is_retired, false)" in query
+    assert "u.test_id" in query
+    assert "m.test_id" in query
+    assert params == {"tag_hex": "00100010", "test_id": "test_elem"}
 
 
 @pytest.mark.anyio
@@ -703,6 +717,7 @@ async def test_get_element_dictionary_entry_composite_vr_repeating_and_curve_wil
             "is_retired": True,
             "description": "",
             "confidentiality_profile": None,
+            "defining_modules": [],
         },
         {
             "tag_hex": "50XX0010",
@@ -714,6 +729,9 @@ async def test_get_element_dictionary_entry_composite_vr_repeating_and_curve_wil
             "is_retired": True,
             "description": "",
             "confidentiality_profile": None,
+            "defining_modules": [
+                {"module_id": "curve", "module_name": "Curve", "is_retired": True},
+            ],
         },
     ]
     curve_wildcard_rows = [
@@ -742,8 +760,56 @@ async def test_get_element_dictionary_entry_composite_vr_repeating_and_curve_wil
     assert res.value.confidentiality_profile is not None
     assert res.value.confidentiality_profile.attribute_id == "50XXXXXX"
     assert res.value.confidentiality_profile.basic_profile == "X"
+    assert res.value.defining_modules == (DefiningModuleRef(module_id="curve", module_name="Curve", is_retired=True),)
     assert "repeating-group pattern" in res.message
     assert len(fake_tx.executed_queries) == 3
+    rep_query, _ = fake_tx.executed_queries[1]
+    assert "(m:DicomModule)-[u:USES_ELEMENT]->(e)" in rep_query
+    assert "coalesce(m.is_retired, false)" in rep_query
+
+
+@pytest.mark.anyio
+async def test_get_element_dictionary_entry_without_defining_modules_defaults_empty() -> None:
+    element_row = {
+        "tag_hex": "00180050",
+        "tag": "(0018,0050)",
+        "keyword": "SliceThickness",
+        "name": "Slice Thickness",
+        "vr": "DS",
+        "vm": "1",
+        "is_retired": False,
+        "description": "",
+        "confidentiality_profile": None,
+        "defining_modules": [],
+    }
+    svc = DicomDictionaryService(neo4j=_FakeReadNeo4jClient(_FakeAsyncTx(batches=[[element_row]])))
+
+    res = await svc.get_element_dictionary_entry("00180050")
+    assert res.status == STATUS_OK
+    assert res.value is not None
+    assert res.value.defining_modules == ()
+
+
+def test_build_defining_modules_deduplicates_sorts_and_normalizes() -> None:
+    assert _build_defining_modules(None) == ()
+    assert _build_defining_modules([]) == ()
+
+    refs = _build_defining_modules(
+        [
+            None,  # type: ignore[list-item]
+            {"module_id": "   ", "module_name": "Blank ID", "is_retired": False},
+            {"module_id": "study", "module_name": None},
+            {"module_id": "patient", "module_name": "Patient", "is_retired": False},
+            {"module_id": "patient", "module_name": "Patient Duplicate", "is_retired": True},
+            {"module_id": "general-image", "module_name": " General Image ", "is_retired": None},
+        ]
+    )
+
+    assert refs == (
+        DefiningModuleRef(module_id="general-image", module_name="General Image", is_retired=False),
+        DefiningModuleRef(module_id="patient", module_name="Patient", is_retired=True),
+        DefiningModuleRef(module_id="study", module_name="study", is_retired=False),
+    )
 
 
 @pytest.mark.anyio

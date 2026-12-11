@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from models.dictionary import (
     CiodSpecification,
     ContextGroupSpecification,
+    DefiningModuleRef,
     DictionaryServiceStatus,
     ElementDictionaryEntry,
     ElementRequirementSpec,
@@ -235,6 +236,13 @@ def test_dicom_endpoints_delegate_status_codes_and_payloads_to_service(
                     keyword="SliceThickness",
                     allowed_vrs=("DS",),
                     vm_spec="1",
+                    defining_modules=(
+                        DefiningModuleRef(
+                            module_id="image-plane",
+                            module_name="Image Plane",
+                            is_retired=False,
+                        ),
+                    ),
                 ),
             )
         ),
@@ -264,7 +272,11 @@ def test_dicom_endpoints_delegate_status_codes_and_payloads_to_service(
     assert container_resp.json()[0]["tag"] == "00180050"
     container_mock.assert_awaited_once_with("image-pixel", container_type="macro")
 
-    assert client.get("/api/v1/dicom/elements/00180050").json()["keyword"] == "SliceThickness"
+    elem_payload = client.get("/api/v1/dicom/elements/00180050").json()
+    assert elem_payload["keyword"] == "SliceThickness"
+    assert elem_payload["defining_modules"] == [
+        {"module_id": "image-plane", "module_name": "Image Plane", "is_retired": False}
+    ]
     assert client.get("/api/v1/dicom/context-groups/29").json()["cid"] == "29"
 
 
@@ -361,11 +373,13 @@ def test_dicom_endpoints_publish_shared_models_in_openapi(client: TestClient) ->
     for model_name in (
         "DictionaryServiceStatus",
         "CiodSpecification",
+        "DefiningModuleRef",
         "ElementRequirementSpec",
         "ElementDictionaryEntry",
         "ContextGroupSpecification",
     ):
         assert model_name in schemas
+    assert "defining_modules" in schemas["ElementDictionaryEntry"]["properties"]
 
 
 def test_existing_system_health_endpoint_unchanged(client: TestClient) -> None:
