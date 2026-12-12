@@ -12,6 +12,7 @@ CREATE CONSTRAINT dicom_macro_id_unique IF NOT EXISTS FOR (n:DicomMacro) REQUIRE
 CREATE CONSTRAINT dicom_sop_class_id_unique IF NOT EXISTS FOR (n:DicomSOPClass) REQUIRE n.id IS UNIQUE;
 CREATE CONSTRAINT dicom_conf_profile_id_unique IF NOT EXISTS FOR (n:DicomConfidentialityProfile) REQUIRE n.id IS UNIQUE;
 CREATE CONSTRAINT dicom_std_ref_id_unique IF NOT EXISTS FOR (n:DicomStandardReference) REQUIRE n.id IS UNIQUE;
+CREATE CONSTRAINT dicom_context_group_id_unique IF NOT EXISTS FOR (n:DicomContextGroup) REQUIRE n.id IS UNIQUE;
 
 // -----------------------------------------------------------------------------
 // 2. Domain Lookup & Test Isolation Property Indexes
@@ -41,6 +42,9 @@ CREATE INDEX dicom_conf_profile_test_id_idx IF NOT EXISTS FOR (n:DicomConfidenti
 CREATE INDEX dicom_std_ref_url_idx IF NOT EXISTS FOR (n:DicomStandardReference) ON (n.source_url);
 CREATE INDEX dicom_std_ref_test_id_idx IF NOT EXISTS FOR (n:DicomStandardReference) ON (n.test_id);
 
+CREATE INDEX dicom_context_group_cid_idx IF NOT EXISTS FOR (n:DicomContextGroup) ON (n.cid);
+CREATE INDEX dicom_context_group_test_id_idx IF NOT EXISTS FOR (n:DicomContextGroup) ON (n.test_id);
+
 // -----------------------------------------------------------------------------
 // 3. DICOM Relationship Indexes (Positive & NOT_* Lifecycle Edges)
 // -----------------------------------------------------------------------------
@@ -61,6 +65,9 @@ CREATE INDEX not_has_conf_profile_id_idx IF NOT EXISTS FOR ()-[r:NOT_HAS_CONFIDE
 
 CREATE INDEX references_standard_id_idx IF NOT EXISTS FOR ()-[r:REFERENCES_STANDARD]-() ON (r.id);
 CREATE INDEX not_references_standard_id_idx IF NOT EXISTS FOR ()-[r:NOT_REFERENCES_STANDARD]-() ON (r.id);
+
+CREATE INDEX includes_concept_id_idx IF NOT EXISTS FOR ()-[r:INCLUDES_CONCEPT]-() ON (r.id);
+CREATE INDEX not_includes_concept_id_idx IF NOT EXISTS FOR ()-[r:NOT_INCLUDES_CONCEPT]-() ON (r.id);
 
 // -----------------------------------------------------------------------------
 // 4. Full-Text (Lucene) Indexes for Hybrid Lexical + Runtime Rerank Retrieval

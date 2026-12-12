@@ -26,6 +26,7 @@ from genkit_google_genai import GoogleAI, VertexAI
 from genkit_ollama import Ollama
 from gosmart_clinical_nlu import IntentModels, load_intent_models, register_intent_spec
 
+from gosmart_dictionary_service.actor.pool import search_actor_runtime
 from gosmart_dictionary_service.core.config import PROJECT_ROOT, Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
@@ -48,6 +49,12 @@ from gosmart_dictionary_service.nlu.find_coding_schema import (
     normalize_coding_schema,
     normalize_dicom_tag,
     normalize_dicom_uid,
+)
+from gosmart_dictionary_service.nlu.phrase_synthesis import (
+    SYNTHESIS_SYSTEM_PROMPT,
+    build_llm_generation_config,
+    build_synthesis_prompt,
+    parse_synthesized_phrases,
 )
 from gosmart_dictionary_service.service.llm_config_service import LLMConfigService
 from gosmart_dictionary_service.service.system_service import DEFAULT_GROUP_CODE, normalize_test_id
@@ -205,10 +212,6 @@ _LEADING_ORPHAN_WORDS_RE = re.compile(
     re.IGNORECASE,
 )
 _DUPLICATE_CONJUNCTION_RE = re.compile(r"\b(and|or)\s+(?:and|or)\b", re.IGNORECASE)
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
-_JSON_ARRAY_SUBSTRING_RE = re.compile(r"\[.*\]", re.DOTALL)
-_LEADING_BULLET_RE = re.compile(r"^(?:[-*•]|\d+[.)])\s*")
 
 # Neo4j queries used by ClinicalNLUService for dynamic schema checks & code reverse-lookups
 _LOADED_SCHEMAS_CYPHER: LiteralString = """
@@ -336,68 +339,6 @@ def _candidate_vocab_ids(vocab: str) -> Tuple[str, ...]:
     if upper == "ICD10":
         return ("ICD10", "ICD10CM", "ICD10PCS")
     return (vocab.strip(),)
-
-
-def parse_synthesized_phrases(
-    raw_text: str,
-    *,
-    exclude: Sequence[str] = (),
-    max_phrases: int = 3,
-) -> List[str]:
-    """Parse LLM-generated alternate search phrases from JSON array or line-oriented text."""
-    if max_phrases <= 0:
-        return []
-    cleaned = _THINK_BLOCK_RE.sub("", raw_text or "").strip()
-    cleaned = _CODE_FENCE_RE.sub("", cleaned).strip()
-    if not cleaned:
-        return []
-
-    raw_items: List[str] = []
-    parsed_json: Any = None
-    try:
-        parsed_json = json.loads(cleaned)
-    except Exception:
-        arr_match = _JSON_ARRAY_SUBSTRING_RE.search(cleaned)
-        if arr_match:
-            try:
-                parsed_json = json.loads(arr_match.group(0))
-            except Exception:
-                parsed_json = None
-
-    if isinstance(parsed_json, list):
-        raw_items = [str(item) for item in parsed_json if isinstance(item, (str, int, float))]
-    elif isinstance(parsed_json, dict):
-        for key in ("phrases", "alternates", "queries", "items"):
-            val = parsed_json.get(key)
-            if isinstance(val, list):
-                raw_items = [str(item) for item in val if isinstance(item, (str, int, float))]
-                break
-    else:
-        for line in cleaned.splitlines():
-            stripped = _LEADING_BULLET_RE.sub("", line.strip()).strip().strip("\"',")
-            lower = stripped.lower()
-            if (
-                not stripped
-                or stripped in {"[", "]", "{", "}"}
-                or lower.startswith(("here are", "sure", "alternate", "json"))
-            ):
-                continue
-            raw_items.append(stripped)
-
-    seen_lower = {" ".join(s.strip().lower().split()) for s in exclude if s and s.strip()}
-    phrases: List[str] = []
-    for item in raw_items:
-        norm = " ".join(item.strip().strip("\"'").split())
-        if not norm or len(norm) < 2 or len(norm) > 120:
-            continue
-        key = norm.lower()
-        if key in seen_lower:
-            continue
-        seen_lower.add(key)
-        phrases.append(norm)
-        if len(phrases) >= max_phrases:
-            break
-    return phrases
 
 
 @runtime_checkable
@@ -668,17 +609,7 @@ class ClinicalNLUService:
 
     provider_name: str = "gosmart-nlu"
 
-    SYNTHESIS_SYSTEM_PROMPT: str = (
-        "You are a clinical terminology and DICOM data dictionary search query expander.\n"
-        "Given a clinical or medical imaging search query (and optional resolved dictionary context), "
-        "generate concise alternate search phrases using standard medical synonyms, clinical terminology "
-        "phrasing (LOINC, SNOMED CT, ICD-10-CM), and DICOM attribute terminology.\n"
-        "Rules:\n"
-        '1. Return ONLY a JSON array of strings, for example: ["phrase 1", "phrase 2", "phrase 3"]\n'
-        "2. Each phrase must be 2 to 8 words long.\n"
-        "3. Do NOT invent or output numeric clinical codes or hexadecimal DICOM tags.\n"
-        "4. Do NOT include explanations, markdown prose, or numbering outside the JSON array."
-    )
+    SYNTHESIS_SYSTEM_PROMPT: str = SYNTHESIS_SYSTEM_PROMPT
 
     _model_cache_lock = threading.Lock()
     _model_cache: Dict[Path, IntentModels] = {}
@@ -709,6 +640,20 @@ class ClinicalNLUService:
     def settings(self) -> Settings:
         return self._settings or get_settings()
 
+    async def _execute_read(
+        self,
+        query: str,
+        parameters: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        if self.settings.SEARCH_ACTORS_ENABLED and self.client is neo4j_client:
+            return await search_actor_runtime.execute_read_async(
+                query,
+                parameters,
+                settings=self.settings,
+                client=self.client,
+            )
+        return await self.client.execute_query(query, parameters)
+
     def parse(
         self,
         query: str,
@@ -719,22 +664,26 @@ class ClinicalNLUService:
         """Synchronously execute the full NLU parse, Neo4j code reverse-lookup, and LLM expansion."""
         return _run_coro_sync(self.parse_async(query, test_id=test_id, expand_with_llm=expand_with_llm))
 
-    async def parse_async(
+    async def prepare_parse_async(
         self,
         query: str,
         *,
         test_id: Optional[str] = None,
         expand_with_llm: Optional[bool] = None,
-    ) -> NLUParseResult:
-        """Execute the full NLU phase asynchronously."""
+    ) -> Tuple[NLUParseResult, List[str], bool]:
+        """Run local NLU extraction, cached schema checks, and concurrent code reverse-lookups without LLM wait."""
         raw = query or ""
         cleaned = " ".join(raw.strip().split())
         if not cleaned:
-            return NLUParseResult(
-                raw_query=raw,
-                normalized_query="",
-                intent=NLUIntent.SEARCH,
-                provider=self.provider_name,
+            return (
+                NLUParseResult(
+                    raw_query=raw,
+                    normalized_query="",
+                    intent=NLUIntent.SEARCH,
+                    provider=self.provider_name,
+                ),
+                [],
+                False,
             )
 
         norm_test_id = normalize_test_id(test_id)
@@ -742,11 +691,10 @@ class ClinicalNLUService:
 
         # 1) Run trained spaCy NLU bundle + supplementary pattern extraction
         extracted, mentioned_schemas, nlu_confidence = self._extract_entities_and_schemas(cleaned, warnings)
-        matched_spans: List[Tuple[int, int]] = [
-            (ent.start_char, ent.end_char)
-            for ent in extracted
-            if ent.start_char is not None and ent.end_char is not None
-        ]
+        matched_spans: List[Tuple[int, int]] = []
+        for ent in extracted:
+            if ent.start_char is not None and ent.end_char is not None:
+                matched_spans.append((ent.start_char, ent.end_char))
 
         # 2) Crosswalk targets, general hints, and intent classification
         target_vocabs: List[str] = []
@@ -842,19 +790,21 @@ class ClinicalNLUService:
         if inferred_vocabs and SearchEntityType.CONCEPT not in inferred_entity_types:
             inferred_entity_types.append(SearchEntityType.CONCEPT)
 
-        # 4) Reverse-lookup found codes in Neo4j & rewrite query string
+        # 4) Concurrent reverse-lookup for found codes in Neo4j & rewrite query string
         context_notes: List[str] = []
-        for ent in extracted:
-            if ent.is_schema_loaded is False:
-                continue
-            resolved_ok, display_text, context_line = await self._reverse_lookup_entity(ent, test_id=norm_test_id)
-            ent.resolved = resolved_ok
-            ent.resolved_display = display_text
-            if resolved_ok and context_line:
-                context_notes.append(context_line)
-            elif not resolved_ok:
-                label = ent.raw_span or f"{ent.vocabulary_id} {ent.code}"
-                warnings.append(f"Code '{label}' was not found in the active dictionary database and was skipped.")
+        eligible_entities = [ent for ent in extracted if ent.is_schema_loaded is not False]
+        if eligible_entities:
+            lookup_results = await asyncio.gather(
+                *(self._reverse_lookup_entity(ent, test_id=norm_test_id) for ent in eligible_entities)
+            )
+            for ent, (resolved_ok, display_text, context_line) in zip(eligible_entities, lookup_results):
+                ent.resolved = resolved_ok
+                ent.resolved_display = display_text
+                if resolved_ok and context_line:
+                    context_notes.append(context_line)
+                elif not resolved_ok:
+                    label = ent.raw_span or f"{ent.vocabulary_id} {ent.code}"
+                    warnings.append(f"Code '{label}' was not found in the active dictionary database and was skipped.")
 
         normalized_query = _FILLER_PREFIX_RE.sub("", cleaned).strip() or cleaned
         if extracted:
@@ -862,29 +812,19 @@ class ClinicalNLUService:
         else:
             rewritten_query = normalized_query
 
-        # 5) Synthesize alternate clinical/DICOM search phrases via inference LLM (gemma4:e2b)
-        should_expand = (
+        should_expand_flag = (
             expand_with_llm
             if expand_with_llm is not None
             else (self.settings.NLU_LLM_EXPANSION_ENABLED and intent in {NLUIntent.SEARCH, NLUIntent.EXACT_LOOKUP})
         )
-        synthesized_phrases: List[str] = []
         seed_phrase = (rewritten_query or "").strip()
-        if should_expand and seed_phrase and self.settings.NLU_MAX_ALTERNATE_PHRASES > 0:
-            synthesized_phrases = await self._synthesize_phrases(
-                seed_query=seed_phrase,
-                raw_query=raw,
-                normalized_query=normalized_query,
-                context_notes=context_notes,
-                max_phrases=self.settings.NLU_MAX_ALTERNATE_PHRASES,
-                warnings=warnings,
-            )
+        should_expand = bool(should_expand_flag and seed_phrase and self.settings.NLU_MAX_ALTERNATE_PHRASES > 0)
 
-        return NLUParseResult(
+        partial = NLUParseResult(
             raw_query=raw,
             normalized_query=normalized_query,
             rewritten_query=rewritten_query,
-            synthesized_phrases=synthesized_phrases,
+            synthesized_phrases=[],
             intent=intent,
             nlu_confidence=round(nlu_confidence, 4) if nlu_confidence is not None else None,
             extracted_codes=extracted,
@@ -897,6 +837,54 @@ class ClinicalNLUService:
             warnings=warnings,
             provider=self.provider_name,
         )
+        return (partial, context_notes, should_expand)
+
+    async def expand_phrases_async(
+        self,
+        *,
+        seed_query: str,
+        raw_query: str,
+        normalized_query: str,
+        context_notes: Sequence[str],
+        max_phrases: Optional[int] = None,
+        warnings: List[str],
+    ) -> List[str]:
+        """Synthesize alternate search phrases via ``LLMExpansionActor`` pool or local fallback."""
+        limit = self.settings.NLU_MAX_ALTERNATE_PHRASES if max_phrases is None else max_phrases
+        if not seed_query.strip() or limit <= 0:
+            return []
+        return await self._synthesize_phrases(
+            seed_query=seed_query.strip(),
+            raw_query=raw_query,
+            normalized_query=normalized_query,
+            context_notes=context_notes,
+            max_phrases=limit,
+            warnings=warnings,
+        )
+
+    async def parse_async(
+        self,
+        query: str,
+        *,
+        test_id: Optional[str] = None,
+        expand_with_llm: Optional[bool] = None,
+    ) -> NLUParseResult:
+        """Execute the full NLU phase asynchronously."""
+        nlu, context_notes, should_expand = await self.prepare_parse_async(
+            query,
+            test_id=test_id,
+            expand_with_llm=expand_with_llm,
+        )
+        if should_expand and nlu.rewritten_query:
+            nlu.synthesized_phrases = await self.expand_phrases_async(
+                seed_query=nlu.rewritten_query,
+                raw_query=nlu.raw_query,
+                normalized_query=nlu.normalized_query,
+                context_notes=context_notes,
+                max_phrases=self.settings.NLU_MAX_ALTERNATE_PHRASES,
+                warnings=nlu.warnings,
+            )
+        return nlu
 
     # -------------------------------------------------------------------------
     # Trained spaCy Bundle Loading & Multi-Entity Extraction
@@ -1173,10 +1161,11 @@ class ClinicalNLUService:
         now = time.monotonic()
         cached = self._schema_cache.get(test_id)
         if cached is not None and ttl > 0 and (now - cached[0]) < ttl:
-            return set(cached[1]) if cached[1] is not None else None
+            cached_schemas = cached[1]
+            return set(cached_schemas) if cached_schemas is not None else None
 
         try:
-            rows = await self.client.execute_query(_LOADED_SCHEMAS_CYPHER, {"test_id": test_id})
+            rows = await self._execute_read(_LOADED_SCHEMAS_CYPHER, {"test_id": test_id})
         except Exception as exc:
             logger.debug("nlu_loaded_schemas_query_skipped", error=str(exc))
             return None
@@ -1205,7 +1194,7 @@ class ClinicalNLUService:
         """Look up ``entity`` in Neo4j and return ``(resolved, display_text, llm_context_line)``."""
         try:
             if entity.vocabulary_id == "DICOM_UID":
-                rows = await self.client.execute_query(
+                rows = await self._execute_read(
                     _REVERSE_LOOKUP_DICOM_SOP_CYPHER,
                     {"uid": entity.code, "test_id": test_id},
                 )
@@ -1221,7 +1210,7 @@ class ClinicalNLUService:
                 hex_only = re.sub(r"[^0-9A-Fa-f]", "", entity.code).upper()
                 tag_hex = hex_only if len(hex_only) == 8 else entity.code.upper()
                 tag_fmt = f"({tag_hex[:4]},{tag_hex[4:]})" if len(tag_hex) == 8 else entity.code
-                rows = await self.client.execute_query(
+                rows = await self._execute_read(
                     _REVERSE_LOOKUP_DICOM_ELEMENT_CYPHER,
                     {
                         "tag_hex": tag_hex,
@@ -1251,7 +1240,7 @@ class ClinicalNLUService:
                         code_candidates.append(tail_token)
 
                 for code_val in code_candidates:
-                    rows = await self.client.execute_query(
+                    rows = await self._execute_read(
                         _REVERSE_LOOKUP_CONCEPT_CYPHER,
                         {"vocab": candidate_vocab, "code": code_val, "test_id": test_id},
                     )
@@ -1393,18 +1382,25 @@ class ClinicalNLUService:
                     max_phrases=max_phrases,
                 )
 
-            prompt_lines = [f"Search query: {seed_query}"]
-            if context_notes:
-                prompt_lines.append("Resolved dictionary context:\n" + "\n".join(f"- {c}" for c in context_notes))
-            prompt_lines.append(
-                f"Generate up to {max_phrases} distinct alternate clinical and DICOM search phrases as a JSON array:"
+            if self.settings.SEARCH_ACTORS_ENABLED and self.client is neo4j_client:
+                return await search_actor_runtime.expand_phrases_async(
+                    seed_query=seed_query,
+                    raw_query=raw_query,
+                    normalized_query=normalized_query,
+                    context_notes=context_notes,
+                    max_phrases=max_phrases,
+                    config=config,
+                    settings=self.settings,
+                )
+
+            prompt = build_synthesis_prompt(
+                seed_query=seed_query,
+                context_notes=context_notes,
+                max_phrases=max_phrases,
             )
-            prompt = "\n\n".join(prompt_lines)
 
             ai, model_ref = self._get_or_create_genkit_client(config)
-            gen_cfg: Dict[str, Any] = {"temperature": 0.1}
-            if config.extra_config:
-                gen_cfg.update(config.extra_config)
+            gen_cfg = build_llm_generation_config(config.extra_config)
 
             response = await ai.generate(
                 model=model_ref,

@@ -230,3 +230,9 @@ docs/zensical/.cache/
 logs/
 tmp/
 /data-source/
+
+ImplementationPlan.md
+
+
+# JetBrains HTTP Client private environment (holds secrets such as API keys)
+http-client.private.env.json

@@ -2,7 +2,8 @@ import asyncio
 import logging
 import ssl
 import threading
-from typing import Any, AsyncGenerator, Dict, List, LiteralString, Optional, Tuple, cast
+from collections.abc import Awaitable, Callable
+from typing import Any, AsyncGenerator, Dict, List, LiteralString, Optional, Tuple, TypeVar, cast
 
 from neo4j import (
     AsyncDriver,
@@ -16,6 +17,7 @@ from neo4j import (
 from gosmart_dictionary_service.core.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 def _resolve_driver_uri_and_tls(uri: str) -> Tuple[str, Dict[str, Any]]:
@@ -152,6 +154,19 @@ class Neo4jClient:
             result = await session.run(cast(LiteralString, query), parameters or {})
             records = [record.data() async for record in result]
             return records
+
+    async def read_transaction(
+        self,
+        transaction_fn: Callable[..., Awaitable[_T]],
+        *args: Any,
+        database: Optional[str] = None,
+        **kwargs: Any,
+    ) -> _T:
+        """Execute an async unit of work inside a managed Neo4j read transaction."""
+        driver = await self.get_async_driver()
+        target_db = database or self.settings.DB_DATABASE
+        async with driver.session(database=target_db) as session:
+            return await session.execute_read(transaction_fn, *args, **kwargs)
 
     def execute_write_tx_sync(
         self,

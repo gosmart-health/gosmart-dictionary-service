@@ -35,7 +35,7 @@ class Settings(BaseSettings):
 
     # Server Core Settings
     APP_NAME: str = Field(default="GoSmart DS", description="Application Name")
-    APP_VERSION: str = Field(default="0.1.0", description="API Version")
+    APP_VERSION: str = Field(default="0.3.0", description="API Version")
     DEBUG: bool = Field(default=False, description="Debug mode flag")
     DEV_MODE: bool = Field(
         default=False,
@@ -250,6 +250,45 @@ class Settings(BaseSettings):
         default=60.0,
         ge=0.0,
         description="TTL in seconds for caching loaded Neo4j coding schemas during NLU schema checks",
+    )
+
+    # Search Concurrency, Pykka Actor Pools & Runtime Ephemeral Caching
+    SEARCH_ACTORS_ENABLED: bool = Field(
+        default=True,
+        description="Enable Pykka ThreadingActor pools for concurrent Neo4j queries, embeddings, and LLM expansion",
+    )
+    GRAPH_QUERY_ACTOR_POOL_SIZE: int = Field(
+        default=8,
+        ge=1,
+        le=64,
+        description="Worker pool size for GraphQueryActor (Neo4j sync driver read transactions)",
+    )
+    EMBEDDING_ACTOR_POOL_SIZE: int = Field(
+        default=4,
+        ge=1,
+        le=32,
+        description="Worker pool size for EmbeddingActor (persistent per-actor Genkit event loops)",
+    )
+    LLM_EXPANSION_ACTOR_POOL_SIZE: int = Field(
+        default=4,
+        ge=1,
+        le=32,
+        description="Worker pool size for LLMExpansionActor (persistent per-actor Genkit event loops)",
+    )
+    LLM_CONFIG_CACHE_TTL_SEC: float = Field(
+        default=60.0,
+        ge=0.0,
+        description="TTL in seconds for caching active Neo4j LLM_Config records resolved by tag",
+    )
+    EMBEDDING_CACHE_MAX_SIZE: int = Field(
+        default=4096,
+        ge=0,
+        description="Maximum ephemeral runtime vectors cached in memory (LRU eviction; 0 disables cache)",
+    )
+    EMBEDDING_CACHE_TTL_SEC: float = Field(
+        default=300.0,
+        ge=0.0,
+        description="TTL in seconds for ephemeral in-memory runtime embedding vectors",
     )
 
     # Dynamic LLM Configuration Security Settings

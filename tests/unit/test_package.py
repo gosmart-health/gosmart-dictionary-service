@@ -14,7 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_version_is_exposed() -> None:
-    assert gosmart_dictionary_service.__version__ == "0.1.0"
+    assert gosmart_dictionary_service.__version__ == "0.3.0"
 
 
 def test_package_lives_under_src_layout() -> None:
