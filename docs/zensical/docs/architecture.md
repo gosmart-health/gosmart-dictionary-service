@@ -137,14 +137,14 @@ flowchart TD
 | **Runtime & Packaging** | Python `>=3.14`, `uv`, `hatchling` | `src/gosmart_dictionary_service` layout; CPU-only runtime container |
 | **Edge & Abuse Protection** | Cloudflare + FastAPI Rate-Limit Middleware | Cloudflare WAF / L3–L7 DDoS protection + per-key `X-API-Key` quotas |
 | **Registration & Email** | `argon2-cffi`, `httpx` + **Brevo API** | Email + password registration with Brevo email confirmation |
-| **HTTP API** | `fastapi` + `uvicorn[standard]` | Versioned under `/api/v1` |
+| **HTTP API** | `fastapi` + `uvicorn[standard]` | Versioned under `/api/v1`; shares `models.dictionary` contracts via `gosmart-models` |
 | **MCP Server** | `mcp` Python SDK (`>=2.3,<3`) | Streamable HTTP (`/mcp`), SSE (`/mcp-sse`), and CLI `STDIO` transports with stateful `MCPSessionContextStore` |
 | **CLI** | `argparse` (`__main__.py`) | Entry points: `gosmart-dictionary-service`, `gosmart-ds` (`serve`, `mcp`, `bootstrap`, `ingest-dicom`, `ingest-clinical-terms`) |
 | **Graph & Full-Text Store** | Standalone `neo4j` (`>=6.4`) | Dedicated non-PHI graph + Neo4j Lucene Full-Text Indexes (Cypher 25 `SEARCH`) |
 | **Clinical NLU** | `gosmart-clinical-nlu` (spaCy `textcat` + `entity_ruler`) | Trained `find_coding_schema` bundle (`nlu_models/intent_models.zip`) + dynamic DB schema alerts |
 | **LLM & Runtime Embeddings** | `genkit` (`genkit-google-genai`, `genkit-ollama`) | Dynamic provider resolution via system `:LLM_Config` (`embedding-v1`, defaulting to `googleai/gemini-embedding-2` @ `768` dims, & `inference-v1`, defaulting to `googleai/gemini-3.1-flash-lite`) |
 | **Offline GNN Pipeline** | PyTorch + PyTorch Geometric (`train` group) | Optional offline structural analytics / GNN experiments (Apple Silicon MPS / CUDA) |
-| **Concurrency** | `pykka` Actor Model | Non-blocking bulk terminology and DICOM ingestion (`DicomIngestionActor`, `ClinicalTermsIngestionActor`) |
+| **Concurrency** | `pykka` Actor Model | Ingestion actors (`DicomIngestionActor`, `ClinicalTermsIngestionActor`) + bounded search pools (`GraphQueryActor`, `EmbeddingActor`, `LLMExpansionActor`) |
 | **Configuration & Logs** | `pydantic-settings` (`GOSMART_DS_*`), `structlog` | `.env` + `tests/.env` resolution; rotating JSON/console logs (`stderr` stream on MCP `stdio`) |
 | **Documentation** | `zensical` (`docs` dependency group) | Hosted docs and local live preview under `docs/zensical/` |
 
@@ -159,7 +159,7 @@ flowchart TD
    - Graph entities inherit from `AuditableNode` / `AuditableRelation` (`id`, `test_id`, `Action`, `ActedAt`, `ActedBy`, `CreatedAt`, `UpdatedAt`, `ExpiresAt`).
    - Retired DICOM attributes and deprecated clinical codes are **never hard-deleted**—historical clinical studies and FHIR resources still reference them. Instead, their status flags (`is_retired`, `is_deprecated`, `valid_end_date`) are updated, and superseded ontology edges transition to `NOT_<REL_TYPE>` (e.g., `:NOT_IS_A`, `:NOT_MAPS_TO`) while preserving provenance.
 4. **Actor Pattern for Long-Running / Blocking I/O**
-   - Terminology archives (OHDSI Athena CSVs, multi-million-row relationship tables) and Innolitics DICOM JSON ingestion run inside dedicated Pykka actors (`DicomIngestionActor`, `ClinicalTermsIngestionActor`) so FastAPI and MCP endpoints remain responsive.
+   - Terminology archives (OHDSI Athena CSVs, multi-million-row relationship tables) and Innolitics DICOM JSON ingestion run inside dedicated Pykka actors (`DicomIngestionActor`, `ClinicalTermsIngestionActor`). Search operations dispatch concurrent Neo4j reads (`GraphQueryActor`), runtime embeddings (`EmbeddingActor` with persistent per-actor Genkit loops + shared LRU/TTL `EmbeddingCache`), and LLM query expansion (`LLMExpansionActor`) through bounded `ActorPool` workers bridged non-blockingly to `asyncio`.
 5. **Production-Safe Test Isolation (`test_id`)**
    - All test-created nodes and relationships carry a non-empty `test_id`. Tests clean up matching `test_id` records **before** execution (rather than after) so post-test graph state remains inspectable on failure or completion.
 
@@ -330,8 +330,8 @@ Neo4j Lucene Full-Text Indexes (Cypher 25 `SEARCH ... FULLTEXT INDEX`)
       │  (Top-K lexical candidates + 1-hop [:IS_A] parent convergence for Concepts)
       ▼
 Runtime In-Memory Vector Reranking (EmbeddingService.compute_vectors)
-  • Batch-embeds query phrases + contextualized candidate summaries via active :LLM_Config (embedding-v1)
-  • Computes exact L2-normalized cosine similarity in Python memory with per-request candidate caching
+  • Batch-embeds query phrases + deduplicated delta candidate summaries via EmbeddingActor pool (LRU+TTL EmbeddingCache) and TTL-cached :LLM_Config (embedding-v1)
+  • Computes exact L2-normalized cosine similarity in memory via C-accelerated math.sumprod
   • Gracefully falls back to pure Lucene BM25 ranking when the embedding provider is unavailable
 ```
 
@@ -375,8 +375,8 @@ To guarantee **zero hallucinated codes** while aiding cross-domain discovery acr
 
 1. **Stage 1 — Trained spaCy NLU & Dynamic Schema Check (`ClinicalNLUService`):** Runs incoming queries through the trained `gosmart-clinical-nlu` (`find_coding_schema`) spaCy bundle (`GOSMART_DS_NLU_MODEL_PATH`, default `./nlu_models/intent_models.zip`) to extract `CODING_SCHEMA`, `CODING_CODE`, `DICOM_TAG`, and `DICOM_UID` spans, and inspects active Neo4j `:CodeSystem` / `:DicomElement` availability (cached for `GOSMART_DS_NLU_SCHEMA_CACHE_TTL_SEC` seconds) to alert users via `warnings` whenever an extracted schema is not loaded in the current database.
 2. **Stage 2 — Deterministic Exact Match (`score = 1.0`) & Reverse-Lookup Query Rewrite:** Resolves extracted codes/tags directly in Neo4j (`MatchSource.EXACT_CODE`, `score = 1.0`), replaces resolved code spans in the query string with their Neo4j `Concept.display` / `DicomElement.name` (`nlu.rewritten_query`), and strips unknown codes so unresolved raw numbers are never sent to the LLM.
-3. **Stage 3 — Genkit LLM Alternate Phrase Synthesis (`inference-v1` / `gemini-3.1-flash-lite`):** Synthesizes up to `GOSMART_DS_NLU_MAX_ALTERNATE_PHRASES` concise clinical and DICOM alternate search phrases via Genkit (`GOSMART_DS_NLU_LLM_EXPANSION_ENABLED=true`, with graceful warning fallback if the inference provider is offline).
-4. **Stage 4 — Multi-Phrase Lucene + In-Memory Semantic Vector Reranking:** Batch-embeds the rewritten query and synthesized phrases via `EmbeddingService` (`embedding-v1`) and executes unified retrieve-and-rerank hybrid discovery across both Clinical Concepts (Lucene `concept_fulltext_idx` + 1-hop `[:IS_A]` parent convergence + runtime in-memory cosine rerank) and DICOM entities (Lucene `dicom_element_fulltext_idx` / `dicom_structure_fulltext_idx` + runtime in-memory cosine rerank over contextualized candidate text, sharing a per-request candidate vector cache).
+3. **Stage 3 — Wave 1 Overlapped LLM Synthesis + Primary Search & Embedding:** Dispatches `LLMExpansionActor` phrase synthesis (`inference-v1`) concurrently with deterministic code lookups, primary query embedding, and primary Clinical + DICOM Neo4j retrieval/candidate embedding via `GraphQueryActor` and `EmbeddingActor` pools.
+4. **Stage 4 — Wave 2 Concurrent Multi-Phrase Retrieval & Delta Vector Reranking:** Runs synthesized phrases concurrently across Clinical (`concept_fulltext_idx` + 1-hop `[:IS_A]` parent convergence) and DICOM (`dicom_element_fulltext_idx` + `dicom_structure_fulltext_idx` concurrently), batch-embeds only newly discovered delta candidate IDs (sharing both per-request and cross-request LRU/TTL `EmbeddingCache`), and computes cosine similarity via C-accelerated `math.sumprod`.
 5. **Stage 5 — Discounted Probability & Consensus Aggregation:** Retains deterministic code matches at `score = 1.0` and aggregates discovered Clinical + DICOM candidates beneath them at discounted probabilities (`0.78` weight / `0.85` cap for `rewritten_query` when exact hits exist; `0.68` weight / `0.78` cap with `MatchSource.LLM_EXPANSION` for synthesized phrases, plus a `+0.03` multi-phrase consensus boost).
 
 ### 5.3 API & MCP Interfaces (`api/v1/` & `service/mcp_service.py`)
@@ -392,6 +392,16 @@ To guarantee **zero hallucinated codes** while aiding cross-domain discovery acr
 #### Grounded Dictionary AI Chat API (`/api/v1/chat`)
 
 - `POST /api/v1/chat` — Natural-language clinical terminology and DICOM assistant backed by `DictionaryChatService` (`scope="auto" | "clinical" | "dicom"`, `include_related`, NLU routing metadata, warnings, drill-down FHIR citations, and `quota` status; authenticated via session cookie, JWT Bearer token, or `X-API-Key`; metered at `1` query per request for `PUBLIC` tier with `X-RateLimit-*` and `429 Retry-After` headers).
+
+#### DICOM Dictionary API (`/api/v1/dicom` — `models.dictionary` contracts, optional auth)
+
+Endpoints servicing `gosmart-dicom-compliance-kit` (`HttpDictionaryClient`), declaring shared `models.dictionary` response models from `gosmart-models` (optional auth via `X-API-Key`, Bearer JWT, or session cookie):
+
+- `GET /api/v1/dicom/health` — Returns `DictionaryServiceStatus` (verifies Neo4j node count `> 0` across all 7 DICOM labels via `DicomDictionaryService.get_health()`).
+- `GET /api/v1/dicom/ciods/{sop_class_uid}` — Returns `CiodSpecification` (resolves a SOP Class UID or case-insensitive `DicomCIOD` name/regex to its Composite IOD, Modules, and Functional Group Macros via `DicomDictionaryService.get_ciod_specification()`).
+- `GET /api/v1/dicom/containers/{container_id}/elements` — Returns `list[ElementRequirementSpec]` (attribute requirement rules for a `DicomModule` or `DicomMacro` container via `DicomDictionaryService.get_container_elements()`, defaulting to `DicomModule` with `DicomMacro` fallback and optional `?container_type=module|macro` qualifier).
+- `GET /api/v1/dicom/elements/{tag}` — Returns `ElementDictionaryEntry` (normative PS3.6 metadata, parsed allowed VRs, repeating-group resolution, PS3.3 defining modules projected from `(:DicomModule)-[:USES_ELEMENT]->(:DicomElement)` into `defining_modules`, and PS3.15 confidentiality profile flags via `DicomDictionaryService.get_element_dictionary_entry()`).
+- `GET /api/v1/dicom/context-groups/{cid}` — Returns `ContextGroupSpecification` (normative PS3.16 coded concepts and extensibility via `DicomDictionaryService.get_context_group()` querying `(:DicomContextGroup)-[:INCLUDES_CONCEPT]->(:Concept)`; returns HTTP `404` when a CID is not yet ingested).
 
 #### Terminology Dictionary API (`/api/v1/dictionary` — requires `X-API-Key`)
 

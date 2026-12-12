@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 STATUS_OK = 200
 STATUS_BAD_REQUEST = 400
+STATUS_NOT_FOUND = 404
 STATUS_INTERNAL_ERROR = 500
 
 

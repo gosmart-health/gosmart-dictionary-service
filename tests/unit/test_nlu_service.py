@@ -331,3 +331,50 @@ def test_nlu_service_default_googleai_gemini_31_flash_lite_client() -> None:
     ai, model_ref = svc._get_or_create_genkit_client(cfg.model_copy(update={"api_key": ""}))
     assert ai is not None
     assert model_ref == "googleai/gemini-3.1-flash-lite"
+
+
+def test_prepare_parse_async_runs_reverse_lookups_concurrently_without_llm_wait() -> None:
+    import time
+
+    class _DelayedReverseClient(_MockNeo4jClient):
+        async def execute_query(
+            self,
+            query: str,
+            parameters: Optional[Dict[str, Any]] = None,
+            database: Optional[str] = None,
+        ) -> List[Dict[str, Any]]:
+            if "MATCH (c:Concept" in query or "RETURN e.tag AS tag" in query:
+                await asyncio.sleep(0.08)
+            return await super().execute_query(query, parameters, database)
+
+    client = _DelayedReverseClient(
+        code_systems=["LOINC", "ICD10CM"],
+        has_dicom=True,
+        concepts={
+            ("LOINC", "87279-6"): {
+                "vocabulary_id": "LOINC",
+                "code": "87279-6",
+                "display": "CT Chest for screening",
+                "domain_id": "Procedure",
+            },
+            ("ICD10CM", "E11.9"): {
+                "vocabulary_id": "ICD10CM",
+                "code": "E11.9",
+                "display": "Type 2 diabetes mellitus",
+                "domain_id": "Condition",
+            },
+        },
+    )
+    svc = ClinicalNLUService(client=client)  # type: ignore[arg-type]
+    # Warm up spaCy extraction once so timing measures concurrent Neo4j reverse lookups cleanly
+    svc._extract_entities_and_schemas("Warmup LOINC 87279-6", [])
+    t0 = time.perf_counter()
+    partial, ctx_notes, should_expand = asyncio.run(
+        svc.prepare_parse_async("Compare LOINC 87279-6 and ICD-10-CM E11.9")
+    )
+    elapsed = time.perf_counter() - t0
+
+    assert should_expand is True
+    assert partial.synthesized_phrases == []
+    assert len(ctx_notes) == 2
+    assert elapsed < 0.14

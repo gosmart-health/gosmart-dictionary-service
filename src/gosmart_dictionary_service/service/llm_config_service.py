@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, LiteralString, Optional, cast
+import threading
+import time
+from typing import Any, Dict, List, LiteralString, Optional, Tuple, cast
 
 from gosmart_dictionary_service.core.config import Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
@@ -242,11 +244,63 @@ def _build_upsert_params(
     }
 
 
+_ConfigCacheKey = Tuple[str, Optional[str], Optional[str], Optional[str], Optional[str]]
+
+
 class LLMConfigService:
     """Async and sync Neo4j service for group-scoped ``LLM_Config`` records."""
 
-    def __init__(self, client: Optional[Neo4jClient] = None) -> None:
+    def __init__(
+        self,
+        client: Optional[Neo4jClient] = None,
+        *,
+        settings: Optional[Settings] = None,
+    ) -> None:
         self.client = client or neo4j_client
+        self._settings = settings
+        self._cache_lock = threading.Lock()
+        self._tag_cache: Dict[_ConfigCacheKey, Tuple[float, LLM_Config]] = {}
+
+    @property
+    def settings(self) -> Settings:
+        return self._settings or get_settings()
+
+    def clear_cache(self) -> None:
+        """Clear all cached tag-lookup ``LLM_Config`` entries."""
+        with self._cache_lock:
+            self._tag_cache.clear()
+
+    @staticmethod
+    def _build_cache_key(params: Dict[str, Any]) -> _ConfigCacheKey:
+        return (
+            str(params["tag"]),
+            params["group_id"],
+            params["group_code"],
+            params["group_name"],
+            params["test_id"],
+        )
+
+    def _get_cached_config(self, key: _ConfigCacheKey) -> Optional[LLM_Config]:
+        ttl = self.settings.LLM_CONFIG_CACHE_TTL_SEC
+        if ttl <= 0:
+            return None
+        now = time.monotonic()
+        with self._cache_lock:
+            entry = self._tag_cache.get(key)
+            if entry is None:
+                return None
+            stored_at, cfg = entry
+            if (now - stored_at) >= ttl:
+                self._tag_cache.pop(key, None)
+                return None
+            return cfg.model_copy(deep=True)
+
+    def _set_cached_config(self, key: _ConfigCacheKey, cfg: LLM_Config) -> None:
+        ttl = self.settings.LLM_CONFIG_CACHE_TTL_SEC
+        if ttl <= 0:
+            return
+        with self._cache_lock:
+            self._tag_cache[key] = (time.monotonic(), cfg.model_copy(deep=True))
 
     async def upsert_llm_config(
         self,
@@ -260,6 +314,7 @@ class LLMConfigService:
         records = await self.client.execute_query(_UPSERT_LLM_CONFIG_CYPHER, params)
         if not records:
             raise ValueError(f"Target Group '{group_id}' was not found while upserting LLM_Config '{config.tag}'.")
+        self.clear_cache()
         row = records[0]
         return _dict_to_llm_config_response(row["config"], row.get("groups"))
 
@@ -281,6 +336,7 @@ class LLMConfigService:
         row = self.client.execute_write_tx_sync(_tx)
         if not row:
             raise ValueError(f"Target Group '{group_id}' was not found while upserting LLM_Config '{config.tag}'.")
+        self.clear_cache()
         return _dict_to_llm_config_response(row["config"], row.get("groups"))
 
     async def seed_default_configs(
@@ -351,10 +407,17 @@ class LLMConfigService:
             "group_name": effective_name,
             "test_id": _normalize_test_id(test_id),
         }
+        cache_key = self._build_cache_key(params)
+        cached = self._get_cached_config(cache_key)
+        if cached is not None:
+            return cached
+
         records = await self.client.execute_query(_GET_LLM_CONFIG_BY_TAG_CYPHER, params)
         if not records:
             return None
-        return _dict_to_llm_config_model(records[0]["config"])
+        model = _dict_to_llm_config_model(records[0]["config"])
+        self._set_cached_config(cache_key, model)
+        return model.model_copy(deep=True)
 
     def get_llm_config_by_tag_sync(
         self,
@@ -374,13 +437,20 @@ class LLMConfigService:
             "group_name": effective_name,
             "test_id": _normalize_test_id(test_id),
         }
+        cache_key = self._build_cache_key(params)
+        cached = self._get_cached_config(cache_key)
+        if cached is not None:
+            return cached
+
         driver = self.client.get_sync_driver()
         with driver.session(database=self.client.settings.DB_DATABASE) as session:
             result = session.run(cast(LiteralString, _GET_LLM_CONFIG_BY_TAG_CYPHER), params)
             record = result.single()
             if record is None:
                 return None
-            return _dict_to_llm_config_model(record["config"])
+            model = _dict_to_llm_config_model(record["config"])
+            self._set_cached_config(cache_key, model)
+            return model.model_copy(deep=True)
 
     async def list_llm_configs(
         self,
@@ -406,6 +476,8 @@ class LLMConfigService:
             _SOFT_DELETE_LLM_CONFIG_CYPHER,
             {"config_id": config_id, "acted_by": acted_by},
         )
+        if records:
+            self.clear_cache()
         return bool(records)
 
 

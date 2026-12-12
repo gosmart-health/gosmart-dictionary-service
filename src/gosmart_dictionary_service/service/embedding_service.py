@@ -14,7 +14,12 @@ from genkit_ollama import Ollama
 from gosmart_dictionary_service.core.config import Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
-from gosmart_dictionary_service.model.embedding import EmbeddingTaskType, normalize_and_truncate_vector
+from gosmart_dictionary_service.model.embedding import (
+    EmbeddingCache,
+    EmbeddingCacheKey,
+    EmbeddingTaskType,
+    normalize_and_truncate_vector,
+)
 from gosmart_dictionary_service.model.llm_config import (
     DEFAULT_EMBEDDING_CONFIG_TAG,
     LLM_Config,
@@ -27,6 +32,28 @@ logger = get_logger("gosmart_ds.embedding")
 
 EmbedVectorsFn = Callable[[Sequence[str], LLM_Config], Sequence[Sequence[float]]]
 _CLOUD_EMBED_PROVIDERS = frozenset({"googleai", "gemini", "vertexai"})
+
+
+def _build_cache_key(
+    config: LLM_Config,
+    *,
+    task_type: EmbeddingTaskType,
+    title: Optional[str],
+    text: str,
+) -> EmbeddingCacheKey:
+    norm_title = title.strip() if isinstance(title, str) and title.strip() else ""
+    return (
+        config.provider.strip().lower(),
+        config.model.strip(),
+        config.url,
+        config.dimensions,
+        config.dimensions_truncated,
+        config.location,
+        config.project_id or "",
+        task_type,
+        norm_title,
+        text,
+    )
 
 
 def _format_ollama_texts(
@@ -58,11 +85,20 @@ class EmbeddingService:
         llm_config_service: Optional[LLMConfigService] = None,
         settings: Optional[Settings] = None,
         embed_fn: Optional[EmbedVectorsFn] = None,
+        cache: Optional[EmbeddingCache] = None,
     ) -> None:
         self.client = client or neo4j_client
         self.llm_config_service = llm_config_service or LLMConfigService(client=self.client)
         self.settings = settings or get_settings()
         self._embed_fn = embed_fn
+        self.cache = (
+            cache
+            if cache is not None
+            else EmbeddingCache(
+                max_size=self.settings.EMBEDDING_CACHE_MAX_SIZE,
+                ttl_sec=self.settings.EMBEDDING_CACHE_TTL_SEC,
+            )
+        )
         self._client_lock = threading.Lock()
         self._genkit_clients: Dict[Tuple[Any, ...], Genkit] = {}
 
@@ -191,6 +227,7 @@ class EmbeddingService:
         *,
         task_type: EmbeddingTaskType = "RETRIEVAL_DOCUMENT",
         titles: Optional[Sequence[Optional[str]]] = None,
+        use_cache: bool = True,
     ) -> List[List[float]]:
         """Compute L2-normalized vectors for a batch of texts asynchronously."""
         if not texts:
@@ -199,31 +236,102 @@ class EmbeddingService:
         if titles is not None and len(titles) != len(texts):
             raise ValueError(f"titles length ({len(titles)}) must match texts length ({len(texts)}).")
 
+        expected_dim = config.dimensions_truncated or config.dimensions
+
         if self._embed_fn is not None:
             raw_vectors = list(self._embed_fn(texts, config))
-        else:
+            if len(raw_vectors) != len(texts):
+                raise RuntimeError(
+                    f"Embedding provider '{config.provider}/{config.model}' returned {len(raw_vectors)} vectors "
+                    f"for {len(texts)} input texts."
+                )
+            return [
+                normalize_and_truncate_vector(
+                    vec,
+                    dimensions_truncated=config.dimensions_truncated,
+                    expected_dimensions=expected_dim,
+                )
+                for vec in raw_vectors
+            ]
+
+        cache_active = use_cache and self.cache is not None and self.cache.enabled
+        if not cache_active:
             raw_vectors = await self._embed_with_genkit(
                 texts,
                 config,
                 task_type=task_type,
                 titles=titles,
             )
+            if len(raw_vectors) != len(texts):
+                raise RuntimeError(
+                    f"Embedding provider '{config.provider}/{config.model}' returned {len(raw_vectors)} vectors "
+                    f"for {len(texts)} input texts."
+                )
+            return [
+                normalize_and_truncate_vector(
+                    vec,
+                    dimensions_truncated=config.dimensions_truncated,
+                    expected_dimensions=expected_dim,
+                )
+                for vec in raw_vectors
+            ]
 
-        if len(raw_vectors) != len(texts):
+        assert self.cache is not None
+        keys: List[EmbeddingCacheKey] = [
+            _build_cache_key(
+                config,
+                task_type=task_type,
+                title=titles[idx] if (titles is not None and task_type == "RETRIEVAL_DOCUMENT") else None,
+                text=text,
+            )
+            for idx, text in enumerate(texts)
+        ]
+        cached_by_idx = self.cache.get_many(keys)
+        if len(cached_by_idx) == len(texts):
+            return [cached_by_idx[i] for i in range(len(texts))]
+
+        ordered_out: List[Optional[List[float]]] = [cached_by_idx.get(i) for i in range(len(texts))]
+        unique_miss_keys: Dict[EmbeddingCacheKey, Tuple[str, Optional[str], List[int]]] = {}
+        for idx, key in enumerate(keys):
+            if idx in cached_by_idx:
+                continue
+            raw_title = titles[idx] if (titles is not None and task_type == "RETRIEVAL_DOCUMENT") else None
+            if key not in unique_miss_keys:
+                unique_miss_keys[key] = (texts[idx], raw_title, [idx])
+            else:
+                unique_miss_keys[key][2].append(idx)
+
+        miss_keys = list(unique_miss_keys.keys())
+        miss_texts = [unique_miss_keys[k][0] for k in miss_keys]
+        miss_titles: Optional[List[Optional[str]]] = (
+            [unique_miss_keys[k][1] for k in miss_keys] if titles is not None else None
+        )
+
+        raw_vectors = await self._embed_with_genkit(
+            miss_texts,
+            config,
+            task_type=task_type,
+            titles=miss_titles,
+        )
+        if len(raw_vectors) != len(miss_texts):
             raise RuntimeError(
                 f"Embedding provider '{config.provider}/{config.model}' returned {len(raw_vectors)} vectors "
-                f"for {len(texts)} input texts."
+                f"for {len(miss_texts)} input texts."
             )
 
-        expected_dim = config.dimensions_truncated or config.dimensions
-        return [
-            normalize_and_truncate_vector(
-                vec,
+        to_cache: List[Tuple[EmbeddingCacheKey, Sequence[float]]] = []
+        for key, raw_vec in zip(miss_keys, raw_vectors):
+            norm_vec = normalize_and_truncate_vector(
+                raw_vec,
                 dimensions_truncated=config.dimensions_truncated,
                 expected_dimensions=expected_dim,
             )
-            for vec in raw_vectors
-        ]
+            to_cache.append((key, norm_vec))
+            for pos in unique_miss_keys[key][2]:
+                ordered_out[pos] = list(norm_vec)
+
+        self.cache.set_many(to_cache)
+        return [vec for vec in ordered_out if vec is not None]
 
     def compute_vectors_sync(
         self,
@@ -232,6 +340,7 @@ class EmbeddingService:
         *,
         task_type: EmbeddingTaskType = "RETRIEVAL_DOCUMENT",
         titles: Optional[Sequence[Optional[str]]] = None,
+        use_cache: bool = True,
     ) -> List[List[float]]:
         """Compute L2-normalized vectors synchronously (safe for worker threads)."""
         if not texts:
@@ -254,7 +363,15 @@ class EmbeddingService:
                 )
                 for vec in raw_vectors
             ]
-        return asyncio.run(self.compute_vectors(texts, config, task_type=task_type, titles=titles))
+        return asyncio.run(
+            self.compute_vectors(
+                texts,
+                config,
+                task_type=task_type,
+                titles=titles,
+                use_cache=use_cache,
+            )
+        )
 
     async def embed_document(
         self,
@@ -262,6 +379,7 @@ class EmbeddingService:
         config: LLM_Config,
         *,
         title: Optional[str] = None,
+        use_cache: bool = True,
     ) -> List[float]:
         """Compute a single L2-normalized document embedding with ``RETRIEVAL_DOCUMENT`` semantics."""
         vectors = await self.compute_vectors(
@@ -269,6 +387,7 @@ class EmbeddingService:
             config,
             task_type="RETRIEVAL_DOCUMENT",
             titles=[title] if title is not None else None,
+            use_cache=use_cache,
         )
         return vectors[0]
 
@@ -276,12 +395,15 @@ class EmbeddingService:
         self,
         query: str,
         config: LLM_Config,
+        *,
+        use_cache: bool = True,
     ) -> List[float]:
         """Compute a single L2-normalized query embedding with ``RETRIEVAL_QUERY`` semantics."""
         vectors = await self.compute_vectors(
             [query],
             config,
             task_type="RETRIEVAL_QUERY",
+            use_cache=use_cache,
         )
         return vectors[0]
 
@@ -325,6 +447,7 @@ embedding_service = EmbeddingService()
 
 __all__ = [
     "EmbedVectorsFn",
+    "EmbeddingCache",
     "normalize_and_truncate_vector",
     "EmbeddingService",
     "embedding_service",

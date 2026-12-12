@@ -12,11 +12,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.routing import Route
 
+from gosmart_dictionary_service.actor.pool import search_actor_runtime
 from gosmart_dictionary_service.api.v1.router import api_v1_router
 from gosmart_dictionary_service.core.config import get_settings
 from gosmart_dictionary_service.core.logging import bind_log_context, clear_log_context, get_logger, setup_logging
 from gosmart_dictionary_service.db.neo4j import neo4j_client
 from gosmart_dictionary_service.db.schema_loader import SchemaInitializationError, apply_schema_async
+from gosmart_dictionary_service.service.embedding_service import embedding_service
 from gosmart_dictionary_service.service.mcp_service import (
     DirectMCPMountAlias,
     get_mcp_sse_app,
@@ -54,7 +56,7 @@ https://gosmart.health
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
-    """Application lifespan for managing structured logging, DB drivers, and MCP session manager."""
+    """Application lifespan for managing structured logging, DB drivers, actor pools, and MCP session manager."""
     logo_print()
     setup_logging()
     settings = get_settings()
@@ -64,6 +66,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         version=settings.APP_VERSION,
         dev_mode=settings.DEV_MODE,
         mcp_enabled=settings.MCP_ENABLED,
+        search_actors_enabled=settings.SEARCH_ACTORS_ENABLED,
         log_level=settings.LOG_LEVEL,
         log_format=settings.LOG_FORMAT,
         log_rotation_days=settings.LOG_ROTATION_DAYS,
@@ -104,6 +107,13 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
             raise
         logger.warning("neo4j_init_notice", error=str(e), dev_mode=True)
 
+    if settings.SEARCH_ACTORS_ENABLED:
+        search_actor_runtime.start(
+            settings=settings,
+            client=neo4j_client,
+            embedding_cache=embedding_service.cache,
+        )
+
     try:
         if settings.MCP_ENABLED:
             refresh_mcp_streamable_app(settings)
@@ -113,6 +123,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
             yield
     finally:
         logger.info("server_shutting_down", app_name=settings.APP_NAME)
+        search_actor_runtime.shutdown()
         await neo4j_client.close()
         logger.info("server_shutdown_complete")
 
