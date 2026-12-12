@@ -13,4 +13,4 @@ or equivalently::
     uv run python -m gosmart_dictionary_service
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

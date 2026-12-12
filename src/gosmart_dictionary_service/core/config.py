@@ -35,7 +35,7 @@ class Settings(BaseSettings):
 
     # Server Core Settings
     APP_NAME: str = Field(default="GoSmart DS", description="Application Name")
-    APP_VERSION: str = Field(default="0.2.0", description="API Version")
+    APP_VERSION: str = Field(default="0.3.0", description="API Version")
     DEBUG: bool = Field(default=False, description="Debug mode flag")
     DEV_MODE: bool = Field(
         default=False,

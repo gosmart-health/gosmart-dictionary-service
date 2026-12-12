@@ -1,6 +1,6 @@
 [project]
 name = "gosmart-dictionary-service"
-version = "0.2.0"
+version = "0.3.0"
 description = "Gosmart.Health Dictionary Service — terminology dictionary API backed by a Neo4j knowledge graph and Genkit LLM flows"
 readme = "README.md"
 requires-python = ">=3.14"

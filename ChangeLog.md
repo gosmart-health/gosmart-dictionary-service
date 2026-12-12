@@ -7,12 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
 ### Added
 - **DICOM Standard Knowledge API (#17, #19)**:
   - Added versioned DICOM dictionary endpoints under `/api/v1/dicom` (`GET /api/v1/dicom/health`, `GET /api/v1/dicom/ciods/{sop_class_uid}`, `GET /api/v1/dicom/containers/{container_id}/elements`, `GET /api/v1/dicom/elements/{tag}`, `GET /api/v1/dicom/context-groups/{cid}`) backed by `DicomDictionaryService` and shared `models.dictionary` contracts from `gosmart-models`.
   - Projected PS3.3 defining module references (`defining_modules`) from `USES_ELEMENT` relationships into `/api/v1/dicom/elements/{tag}` responses with deterministic deduplication and sorting (#19).
   - Added `DicomContextGroup` Neo4j schema constraints/indexes (`dicom_schema.cypher`), `Neo4jClient.read_transaction`, `STATUS_NOT_FOUND`, and REST client live verification files (`tests/rest-client-live/`).
-  - Added comprehensive unit test coverage (`tests/unit/test_dicom_api.py`, `tests/unit/test_dicom_dictionary_service.py`) and Neo4j integration test coverage (`tests/integration/test_dicom_pipeline_neo4j.py`).
+  - Added comprehensive unit test coverage (`tests/unit/test_dicom_api.py`, `tests/unit/test_dicom_dictionary_service.py`, bringing isolated unit tests to 227) and Neo4j integration test coverage (`tests/integration/test_dicom_pipeline_neo4j.py`).
 
 ### Changed
 - **Neo4j Local Docker & Auth Configuration**:
@@ -20,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Re-tuned heap and pagecache sizes in `neo4j-local-docker/docker-compose-16G.yaml` for dedicated 16 GB RAM hosts.
 - **Packaging**:
   - Configured `gosmart-models` in `pyproject.toml` (`[tool.uv.sources]`) to resolve from the public `gosmart-health/gosmart-models` GitHub repository (`subdirectory = "python"`).
+
+### Fixed
+- Isolated `test_dicom_endpoints_allow_optional_authentication` in `tests/unit/test_dicom_api.py` from live Neo4j quota-refill queries so the unit test suite runs cleanly in offline CI environments.
 
 ## [0.2.0] - 2026-12-05
 
@@ -80,6 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Isolated unit test suite (`tests/unit`, 173 tests) and offline-aware Neo4j integration test suite (`tests/integration`).
   - Zensical documentation site (`docs/zensical/`), architecture design notes (`docs/design_notes/`), and interactive Jupyter playgrounds (`notebooks/`).
 
-[Unreleased]: https://github.com/gosmart-health/gosmart-dictionary-service/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/gosmart-health/gosmart-dictionary-service/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/gosmart-health/gosmart-dictionary-service/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/gosmart-health/gosmart-dictionary-service/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/gosmart-health/gosmart-dictionary-service/releases/tag/v0.1.0
