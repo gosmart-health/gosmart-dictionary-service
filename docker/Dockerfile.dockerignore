@@ -1,0 +1,32 @@
+# BuildKit per-Dockerfile ignore file (used when building with -f docker/Dockerfile .)
+
+.git/
+.github/
+.idea/
+.venv/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local environment & logs
+.env
+.env.*
+logs/
+*.log
+
+# Non-runtime directories
+docker/
+docs/
+devop-scripts/
+neo4j-local-docker/
+notebooks/
+skills/
+tests/
+training/
+
+# Local helper scripts & docs
+*.sh
+ChangeLog.md
+walkthrough.md

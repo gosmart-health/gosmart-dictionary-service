@@ -1,0 +1,24 @@
+services:
+  gosmart-dictionary-service:
+    image: imanabu/gosmart-dictionary-service:0.3.0
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: gosmart-dictionary-service
+    restart: unless-stopped
+    ports:
+      - "${GOSMART_DS_PORT:-8081}:8081"
+    env_file:
+      - ../.env
+    environment:
+      GOSMART_DS_HOST: "0.0.0.0"
+      GOSMART_DS_PORT: "8081"
+      GOSMART_DS_RELOAD: "false"
+      GOSMART_DS_LOG_DIR: "/app/logs"
+    volumes:
+      - gosmart_ds_logs:/app/logs
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  gosmart_ds_logs:

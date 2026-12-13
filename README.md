@@ -31,7 +31,10 @@ and Genkit-powered LLM flows for terminology resolution and enrichment.
 
 ```
 gosmart-dictionary-service/
-├── .github/workflows/ci.yml           # Linux CI workflow (Ruff lint/format + isolated unit tests)
+├── .github/workflows/
+│   ├── ci.yml                         # Linux CI workflow (Ruff lint/format + isolated unit tests)
+│   └── docker-release.yml             # Multi-arch Linux Docker build (PR validation + optional release)
+├── docker/                            # Dockerfile, compose, and release script (imanabu/gosmart-dictionary-service)
 ├── pyproject.toml                     # Project metadata, dependencies, NLU entry points, tool config
 ├── .env.example                       # Sample GOSMART_DS_* configuration
 ├── training/                          # spaCy NLU training corpus (`config.json`, `find_coding_schema/`)
@@ -159,6 +162,21 @@ uv run gosmart-ds ingest-clinical-terms --source-dir ./data-source/clinical-term
 
 # Ingest reduced demo-core clinical graph (~455k valid concepts across Condition/Measurement/Procedure/Anatomy/Unit — fits 8 GB Linux VM)
 uv run gosmart-ds ingest-clinical-terms --source-dir ./data-source/clinical-terms --profile demo-core --bootstrap
+```
+
+### Docker & Container Release
+
+Container build files, compose configuration, and the release script live under [`./docker/`](./docker/) (see [`docker/README.md`](./docker/README.md) for full details).
+
+```bash
+# Build for your local host architecture and load into local Docker
+./docker/release.sh --load
+
+# Multi-arch Linux build validation (linux/amd64,linux/arm64, build-only)
+./docker/release.sh
+
+# Build and push public image to Docker Hub (imanabu/gosmart-dictionary-service)
+./docker/release.sh --push --latest
 ```
 
 ### Training the spaCy NLU Model (`gosmart-clinical-nlu`)

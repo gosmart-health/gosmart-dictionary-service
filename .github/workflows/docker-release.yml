@@ -1,0 +1,87 @@
+name: Docker Build & Release
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push image to Docker Hub (imanabu/gosmart-dictionary-service)"
+        type: boolean
+        default: false
+      tag:
+        description: "Optional explicit Docker tag (defaults to pyproject.toml version + sha)"
+        type: string
+        default: ""
+      latest:
+        description: "Also tag image as :latest when pushing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  docker:
+    name: Docker Multi-Arch Build (amd64 & arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU (arm64 emulation)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build (and optionally release) Docker image
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          chmod +x ./docker/release.sh
+
+          ARGS=()
+
+          # Auto-release provision: only push when explicitly enabled via workflow_dispatch
+          # or when DOCKERHUB_AUTO_RELEASE == 'true' on main / v* tag pushes.
+          SHOULD_PUSH="false"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.push }}" == "true" ]]; then
+            SHOULD_PUSH="true"
+          elif [[ "${{ github.event_name }}" == "push" && "${{ vars.DOCKERHUB_AUTO_RELEASE }}" == "true" ]]; then
+            SHOULD_PUSH="true"
+          fi
+
+          if [[ "${SHOULD_PUSH}" == "true" ]]; then
+            if [[ -z "${DOCKERHUB_USERNAME}" || -z "${DOCKERHUB_TOKEN}" ]]; then
+              echo "Error: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets must be set to push." >&2
+              exit 1
+            fi
+            ARGS+=(--push)
+            if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+              if [[ -n "${{ inputs.tag }}" ]]; then
+                ARGS+=(--tag "${{ inputs.tag }}")
+              fi
+              if [[ "${{ inputs.latest }}" == "true" ]]; then
+                ARGS+=(--latest)
+              fi
+            elif [[ "${{ github.ref_type }}" == "tag" ]]; then
+              ARGS+=(--tag "${GITHUB_REF_NAME#v}" --latest)
+            else
+              ARGS+=(--latest)
+            fi
+          fi
+
+          ./docker/release.sh "${ARGS[@]}"
