@@ -36,6 +36,15 @@ def write_synthetic_dicom_seed_dir(target_dir: Path) -> Path:
                 "retired": "N",
             },
             {
+                "id": "00100040",
+                "tag": "(0010,0040)",
+                "name": "Patient's Sex",
+                "keyword": "PatientSex",
+                "valueRepresentation": "CS",
+                "valueMultiplicity": "1",
+                "retired": "N",
+            },
+            {
                 "id": "00180050",
                 "tag": "(0018,0050)",
                 "name": "Slice Thickness",
@@ -119,7 +128,7 @@ def write_synthetic_dicom_seed_dir(target_dir: Path) -> Path:
             },
         ],
         "references.json": {
-            "https://dicom.nema.org/ps3.3#sect_C.7.1.1": "<p>Patient Module Reference</p>",
+            "https://dicom.nema.org/ps3.3#sect_C.7.1.1": "<p>Patient Module Reference (2024a)</p>",
             "https://dicom.nema.org/ps3.3#sect_C.7.6.2": "<p>Image Plane Reference</p>",
         },
         "ciod_to_modules.json": [
@@ -164,6 +173,18 @@ def write_synthetic_dicom_seed_dir(target_dir: Path) -> Path:
             },
             {
                 "moduleId": "patient",
+                "path": "patient:00100040",
+                "tag": "(0010,0040)",
+                "type": "2",
+                "linkToStandard": "https://dicom.nema.org/ps3.3#table_C.7-1",
+                "description": (
+                    "<p>Sex of the named Patient.</p><p>Enumerated Values:</p>"
+                    "<p>M</p><p>male</p><p>F</p><p>female</p><p>O</p><p>other</p>"
+                ),
+                "externalReferences": [],
+            },
+            {
+                "moduleId": "patient",
                 "path": "patient:002031xx",
                 "tag": "(0020,31xx)",
                 "type": "3",
@@ -198,7 +219,10 @@ def write_synthetic_dicom_seed_dir(target_dir: Path) -> Path:
                 "tag": "(0018,0050)",
                 "type": "1C",
                 "linkToStandard": "https://dicom.nema.org/ps3.3#table_C.7.6.16-2",
-                "description": "<p>Nominal reconstructed slice thickness, in mm.</p>",
+                "description": (
+                    "<p>Nominal reconstructed slice thickness, in mm. "
+                    "Required if Window Center (0028,1050) is present.</p>"
+                ),
                 "externalReferences": [
                     {
                         "sourceUrl": "https://dicom.nema.org/ps3.3#sect_C.7.6.2",
@@ -218,19 +242,27 @@ def test_load_dicom_seed_bundle(tmp_path: Path) -> None:
     seed_dir = write_synthetic_dicom_seed_dir(tmp_path / "dicom_seed")
 
     bundle = load_dicom_seed_bundle(seed_dir, test_id="test_bundle", dedupe_reference_edges_per_owner=True)
-    assert len(bundle.elements) == 3
+    assert len(bundle.elements) == 4
     assert len(bundle.ciods) == 1
     assert len(bundle.modules) == 2
     assert len(bundle.macros) == 1
     assert len(bundle.sop_classes) == 1
     assert len(bundle.confidentiality_profiles) == 2
     assert len(bundle.standard_references) == 2
+    assert bundle.detected_dictionary_version == "2024a"
+
+    sex_node = next(el for el in bundle.elements if el.tag_hex == "00100040")
+    assert sex_node.enumerated_values == ["M", "F", "O"]
+    assert sex_node.defined_terms == []
 
     assert len(bundle.implements_ciod) == 1
     assert len(bundle.has_module) == 2
     assert len(bundle.has_func_group_macro) == 1
-    assert len(bundle.module_uses_element) == 3
+    assert len(bundle.module_uses_element) == 4
     assert len(bundle.macro_uses_element) == 1
+    assert bundle.macro_uses_element[0].structured_condition_json is not None
+    assert '"TAG_PRESENT"' in bundle.macro_uses_element[0].structured_condition_json
+    assert '"00281050"' in bundle.macro_uses_element[0].structured_condition_json
     assert len(bundle.has_confidentiality_profile) == 1
     assert bundle.skipped_edges["HAS_CONFIDENTIALITY_PROFILE_UNMATCHED_WILDCARD"] == 1
     # Deduped: patient referenced sect_C.7.1.1 twice -> 1 edge; image-plane -> 1 edge
@@ -255,8 +287,9 @@ def test_dicom_ingester_dry_run_and_batched_writes(tmp_path: Path) -> None:
 
     dry_report = ingester.ingest_sync(DicomIngestionOptions(source_dir=seed_dir, dry_run=True, test_id="dry_1"))
     assert dry_report.dry_run is True
-    assert dry_report.node_counts["DicomElement"] == 3
-    assert dry_report.relation_counts["USES_ELEMENT"] == 4
+    assert dry_report.dictionary_version == "2024a"
+    assert dry_report.node_counts["DicomElement"] == 4
+    assert dry_report.relation_counts["USES_ELEMENT"] == 5
     mock_client.execute_write_tx_sync.assert_not_called()
 
     # Live-mocked batched write with batch_size=2
@@ -287,12 +320,14 @@ def test_dicom_ingester_dry_run_and_batched_writes(tmp_path: Path) -> None:
         )
     )
     assert report.dry_run is False
-    assert sum(report.node_counts.values()) == 12
-    assert sum(report.relation_counts.values()) == 12
+    assert report.dictionary_version == "2024a"
+    assert sum(report.node_counts.values()) == 13
+    assert sum(report.relation_counts.values()) == 13
     mock_sys.bootstrap_system_sync.assert_called_once()
-    # Confirm batch chunking occurred (3 elements with batch_size=2 -> 2 batches of 2 and 1)
+    # Confirm batch chunking occurred (4 elements with batch_size=2 -> 2 batches of 2 and 2)
     element_batches = [size for q, size in executed_queries if "MERGE (n:DicomElement" in q]
-    assert element_batches == [2, 1]
+    assert element_batches == [2, 2]
+    assert any("dicom_dictionary_version" in q for q, _ in executed_queries)
 
 
 def test_dicom_ingestion_actor_ingest_and_cleanup(tmp_path: Path) -> None:
@@ -332,7 +367,7 @@ def test_dicom_ingestion_actor_ingest_and_cleanup(tmp_path: Path) -> None:
         )
         assert res.status == STATUS_OK
         assert res.value is not None
-        assert sum(res.value.node_counts.values()) == 12
+        assert sum(res.value.node_counts.values()) == 13
 
         cleanup_res = ingest_actor.ask(DicomCleanupMessage(test_id="actor_flow"))
         assert cleanup_res.status == STATUS_OK
@@ -346,8 +381,9 @@ def test_dicom_ingestion_actor_ingest_and_cleanup(tmp_path: Path) -> None:
 
 def test_cli_ingest_dicom_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     seed_dir = write_synthetic_dicom_seed_dir(tmp_path / "dicom_seed")
-    exit_code = cli_main(["ingest-dicom", "--source-dir", str(seed_dir), "--dry-run"])
+    exit_code = cli_main(["ingest-dicom", "--source-dir", str(seed_dir), "--dictionary-version", "2025a", "--dry-run"])
     assert exit_code == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["dry_run"] is True
-    assert payload["node_counts"]["DicomElement"] == 3
+    assert payload["dictionary_version"] == "2025a"
+    assert payload["node_counts"]["DicomElement"] == 4

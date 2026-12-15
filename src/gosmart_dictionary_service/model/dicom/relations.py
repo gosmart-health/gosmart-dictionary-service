@@ -29,6 +29,10 @@ from gosmart_dictionary_service.model.dicom.seed import (
     DicomMacroToAttributeSeed,
     DicomModuleToAttributeSeed,
 )
+from gosmart_dictionary_service.model.dicom.spec_parser import (
+    parse_structured_condition,
+    serialize_structured_condition,
+)
 
 
 def _serialize_neo4j_value(value: Any) -> Any:
@@ -89,6 +93,10 @@ class HasModuleRelation(DicomAuditableRelation):
         default=None,
         description="Optional conditional inclusion statement when usage is 'C'",
     )
+    structured_condition_json: Optional[str] = Field(
+        default=None,
+        description="Optional serialized models.dictionary.ConditionExpr JSON when usage is 'C'",
+    )
     information_entity: str = Field(
         ...,
         description="Information Entity category (e.g. 'Patient', 'Study', 'Series', 'Image')",
@@ -120,11 +128,18 @@ class HasModuleRelation(DicomAuditableRelation):
         **audit_kwargs: Any,
     ) -> "HasModuleRelation":
         """Build a ``HasModuleRelation`` from a validated ``DicomCiodToModuleSeed``."""
+        cleaned_stmt = strip_html_to_text(seed.conditional_statement) if seed.conditional_statement else None
+        structured_json = (
+            serialize_structured_condition(parse_structured_condition(cleaned_stmt))
+            if seed.usage == DicomModuleUsage.CONDITIONAL and cleaned_stmt
+            else None
+        )
         return cls(
             start_node_id=start_node_id,
             end_node_id=end_node_id,
             usage=seed.usage,
             conditional_statement=seed.conditional_statement,
+            structured_condition_json=structured_json,
             information_entity=seed.information_entity,
             test_id=test_id,
             **audit_kwargs,
@@ -140,6 +155,10 @@ class HasFuncGroupMacroRelation(DicomAuditableRelation):
     conditional_statement: Optional[str] = Field(
         default=None,
         description="Optional conditional inclusion statement when usage is 'C'",
+    )
+    structured_condition_json: Optional[str] = Field(
+        default=None,
+        description="Optional serialized models.dictionary.ConditionExpr JSON when usage is 'C'",
     )
     module_type: DicomFuncGroupModuleType = Field(
         ...,
@@ -165,11 +184,18 @@ class HasFuncGroupMacroRelation(DicomAuditableRelation):
         **audit_kwargs: Any,
     ) -> "HasFuncGroupMacroRelation":
         """Build a ``HasFuncGroupMacroRelation`` from a validated ``DicomCiodToFuncGroupMacroSeed``."""
+        cleaned_stmt = strip_html_to_text(seed.conditional_statement) if seed.conditional_statement else None
+        structured_json = (
+            serialize_structured_condition(parse_structured_condition(cleaned_stmt))
+            if seed.usage == DicomModuleUsage.CONDITIONAL and cleaned_stmt
+            else None
+        )
         return cls(
             start_node_id=start_node_id,
             end_node_id=end_node_id,
             usage=seed.usage,
             conditional_statement=seed.conditional_statement,
+            structured_condition_json=structured_json,
             module_type=seed.module_type,
             test_id=test_id,
             **audit_kwargs,
@@ -195,6 +221,10 @@ class UsesElementRelation(DicomAuditableRelation):
     description: str = Field(
         default="",
         description="Contextual plain-text attribute description (HTML stripped)",
+    )
+    structured_condition_json: Optional[str] = Field(
+        default=None,
+        description="Optional serialized models.dictionary.ConditionExpr JSON for 1C/2C rules",
     )
     link_to_standard: str = Field(default="", description="URL to DICOM PS3.3 attribute table")
     external_reference_urls: list[str] = Field(
@@ -236,13 +266,24 @@ class UsesElementRelation(DicomAuditableRelation):
     ) -> "UsesElementRelation":
         """Build a ``UsesElementRelation`` from a module- or macro-attribute seed DTO."""
         ref_urls = [ref.source_url for ref in seed.external_references if ref.source_url]
+        cleaned_desc = strip_html_to_text(seed.description)
+        is_conditional = seed.type in (
+            DicomAttributeRequirementType.TYPE_1C,
+            DicomAttributeRequirementType.TYPE_2C,
+        )
+        structured_json = (
+            serialize_structured_condition(parse_structured_condition(cleaned_desc))
+            if is_conditional and cleaned_desc
+            else None
+        )
         return cls(
             start_node_id=start_node_id,
             end_node_id=end_node_id,
             path=seed.path,
             tag=seed.tag,
             requirement_type=seed.type,
-            description=seed.description,
+            description=cleaned_desc,
+            structured_condition_json=structured_json,
             link_to_standard=seed.link_to_standard,
             external_reference_urls=ref_urls,
             test_id=test_id,

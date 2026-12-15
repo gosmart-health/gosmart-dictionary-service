@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +44,8 @@ from gosmart_dictionary_service.model.dicom import (
     ImplementsCiodRelation,
     ReferencesStandardRelation,
     UsesElementRelation,
+    aggregate_global_element_value_domain,
+    detect_dicom_edition_from_references,
     normalize_dicom_tag_hex,
 )
 from gosmart_dictionary_service.service.system_service import (
@@ -90,6 +93,10 @@ class DicomIngestionOptions(BaseModel):
     batch_size: int = Field(default=1000, gt=0, description="Rows per Neo4j UNWIND MERGE write transaction")
     acted_by: str = Field(default="dicom_ingestor", description="Actor identifier recorded in audit fields")
     test_id: Optional[str] = Field(default=None, description="Optional test isolation identifier")
+    dictionary_version: Optional[str] = Field(
+        default=None,
+        description="Optional DICOM standard edition label (e.g. '2024a') stamped onto :System",
+    )
     ensure_schema: bool = Field(default=True, description="Apply Neo4j DDL schema before writing nodes")
     bootstrap_system: bool = Field(
         default=False,
@@ -125,6 +132,10 @@ class DicomIngestionReport(BaseModel):
     source_dir: str = Field(..., description="Resolved source directory path")
     dry_run: bool = Field(default=False, description="True if no database writes were executed")
     test_id: Optional[str] = Field(default=None, description="Optional test isolation identifier")
+    dictionary_version: Optional[str] = Field(
+        default=None,
+        description="Resolved DICOM standard edition label associated with this ingestion run",
+    )
     node_counts: Dict[str, int] = Field(default_factory=dict, description="Nodes merged/validated by Neo4j label")
     relation_counts: Dict[str, int] = Field(
         default_factory=dict,
@@ -159,6 +170,7 @@ class DicomParsedBundle:
     macro_references_standard: List[ReferencesStandardRelation] = field(default_factory=list)
 
     skipped_edges: Dict[str, int] = field(default_factory=dict)
+    detected_dictionary_version: Optional[str] = None
 
 
 def _read_json_file(path: Path) -> Any:
@@ -257,6 +269,7 @@ def load_dicom_seed_bundle(
     references_by_url: Dict[str, DicomStandardReferenceNode] = {}
     if include_references:
         ref_seed = DicomReferencesSeed.model_validate(_read_json_file(base / "references.json"))
+        bundle.detected_dictionary_version = detect_dicom_edition_from_references(ref_seed.root)
         for source_url, raw_content in ref_seed.items():
             ref_node = DicomStandardReferenceNode.from_seed(
                 source_url,
@@ -305,6 +318,7 @@ def load_dicom_seed_bundle(
 
     # 10. Module -> Attribute (module_to_attributes.json) + REFERENCES_STANDARD
     seen_module_refs: set[Tuple[str, str]] = set()
+    element_descriptions_by_hex: Dict[str, List[str]] = defaultdict(list)
     for raw in _read_json_file(base / "module_to_attributes.json"):
         seed = DicomModuleToAttributeSeed.model_validate(raw)
         mod_node = modules_by_id.get(seed.module_id)
@@ -313,15 +327,16 @@ def load_dicom_seed_bundle(
         if mod_node is None or elem_node is None:
             _increment_counter(bundle.skipped_edges, "MODULE_USES_ELEMENT_MISSING_ENDPOINT")
             continue
-        bundle.module_uses_element.append(
-            UsesElementRelation.from_seed(
-                seed,
-                start_node_id=mod_node.id,
-                end_node_id=elem_node.id,
-                test_id=norm_test_id,
-                ActedBy=acted_by,
-            )
+        rel = UsesElementRelation.from_seed(
+            seed,
+            start_node_id=mod_node.id,
+            end_node_id=elem_node.id,
+            test_id=norm_test_id,
+            ActedBy=acted_by,
         )
+        bundle.module_uses_element.append(rel)
+        if rel.description:
+            element_descriptions_by_hex[tag_hex].append(rel.description)
         if include_references and include_reference_edges and seed.external_references:
             for ext_ref in seed.external_references:
                 ref_node = references_by_url.get(ext_ref.source_url)
@@ -390,6 +405,17 @@ def load_dicom_seed_bundle(
                         ActedBy=acted_by,
                     )
                 )
+
+    # Populate globally consistent Enumerated Values / Defined Terms on DicomElement nodes.
+    for tag_hex, descriptions in element_descriptions_by_hex.items():
+        elem_node = elements_by_hex.get(tag_hex)
+        if elem_node is None:
+            continue
+        ev, dt = aggregate_global_element_value_domain(descriptions, elem_node.vr)
+        if ev:
+            elem_node.enumerated_values = list(ev)
+        if dt:
+            elem_node.defined_terms = list(dt)
 
     return bundle
 
@@ -469,6 +495,19 @@ def _rel_to_row(rel: DicomAuditableRelation, *, acted_by: str, test_id: Optional
         "test_id": test_id,
         "acted_by": acted_by,
     }
+
+
+_STAMP_SYSTEM_DICOM_VERSION_CYPHER: LiteralString = """
+UNWIND $rows AS row
+MATCH (sys:System)
+WHERE ((row.test_id IS NULL AND sys.test_id IS NULL) OR (row.test_id IS NOT NULL AND sys.test_id = row.test_id))
+SET sys.dicom_dictionary_version = row.dictionary_version,
+    sys.dicom_ingested_at = datetime({timezone: 'UTC'}),
+    sys.ActedAt = datetime({timezone: 'UTC'}),
+    sys.ActedBy = row.acted_by,
+    sys.UpdatedAt = datetime({timezone: 'UTC'})
+RETURN count(sys) AS written
+"""
 
 
 def _chunked(items: Sequence[Any], batch_size: int) -> List[Sequence[Any]]:
@@ -553,12 +592,19 @@ class DicomIngesterService:
             include_reference_edges=options.include_reference_edges,
             dedupe_reference_edges_per_owner=options.dedupe_reference_edges_per_owner,
         )
+        resolved_version = (
+            (options.dictionary_version or "").strip()
+            or (self.settings.DICOM_DICTIONARY_VERSION or "").strip()
+            or (bundle.detected_dictionary_version or "").strip()
+            or None
+        )
 
         if options.dry_run:
             return DicomIngestionReport(
                 source_dir=str(options.source_dir.resolve()),
                 dry_run=True,
                 test_id=norm_test_id,
+                dictionary_version=resolved_version,
                 node_counts={
                     "DicomElement": len(bundle.elements),
                     "DicomCIOD": len(bundle.ciods),
@@ -722,10 +768,26 @@ class DicomIngesterService:
             "REFERENCES_STANDARD": mod_refs_count + macro_refs_count,
         }
 
+        if resolved_version:
+            version_rows = [
+                {
+                    "dictionary_version": resolved_version,
+                    "test_id": norm_test_id,
+                    "acted_by": options.acted_by,
+                }
+            ]
+
+            def _stamp_tx(tx: Any, rows: List[Dict[str, Any]] = version_rows) -> int:
+                rec = tx.run(_STAMP_SYSTEM_DICOM_VERSION_CYPHER, {"rows": rows}).single()
+                return int(rec["written"]) if rec is not None and rec.get("written") else 0
+
+            self.client.execute_write_tx_sync(_stamp_tx)
+
         duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
         logger.info(
             "dicom_ingestion_completed",
             source_dir=str(options.source_dir.resolve()),
+            dictionary_version=resolved_version,
             total_nodes=sum(node_counts.values()),
             total_relations=sum(relation_counts.values()),
             test_id=norm_test_id,
@@ -735,6 +797,7 @@ class DicomIngesterService:
             source_dir=str(options.source_dir.resolve()),
             dry_run=False,
             test_id=norm_test_id,
+            dictionary_version=resolved_version,
             node_counts=node_counts,
             relation_counts=relation_counts,
             skipped_edges=dict(bundle.skipped_edges),

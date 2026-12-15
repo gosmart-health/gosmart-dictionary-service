@@ -25,6 +25,11 @@ from gosmart_dictionary_service.core.config import Settings, get_settings
 from gosmart_dictionary_service.core.logging import get_logger
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
 from gosmart_dictionary_service.model.dicom.constants import normalize_dicom_tag_hex
+from gosmart_dictionary_service.model.dicom.spec_parser import (
+    aggregate_global_element_value_domain,
+    deserialize_structured_condition,
+    parse_structured_condition,
+)
 from gosmart_dictionary_service.model.result import (
     STATUS_BAD_REQUEST,
     STATUS_INTERNAL_ERROR,
@@ -93,7 +98,8 @@ WITH sop, ciod,
          module_name: m.name,
          information_entity: hm.information_entity,
          usage: hm.usage,
-         conditional_statement: hm.conditional_statement
+         conditional_statement: hm.conditional_statement,
+         structured_condition_json: hm.structured_condition_json
      } END) AS modules
 OPTIONAL MATCH (ciod)-[hf:HAS_FUNC_GROUP_MACRO]->(fgm:DicomMacro)
 WHERE (($test_id IS NULL AND hf.test_id IS NULL) OR ($test_id IS NOT NULL AND hf.test_id = $test_id))
@@ -108,7 +114,8 @@ RETURN sop.sop_class_uid AS sop_class_uid,
            macro_name: fgm.name,
            usage: hf.usage,
            module_type: hf.module_type,
-           conditional_statement: hf.conditional_statement
+           conditional_statement: hf.conditional_statement,
+           structured_condition_json: hf.structured_condition_json
        } END) AS func_group_macros
 """
 
@@ -125,7 +132,8 @@ WITH ciod,
          module_name: m.name,
          information_entity: hm.information_entity,
          usage: hm.usage,
-         conditional_statement: hm.conditional_statement
+         conditional_statement: hm.conditional_statement,
+         structured_condition_json: hm.structured_condition_json
      } END) AS modules
 OPTIONAL MATCH (ciod)-[hf:HAS_FUNC_GROUP_MACRO]->(fgm:DicomMacro)
 WHERE (($test_id IS NULL AND hf.test_id IS NULL) OR ($test_id IS NOT NULL AND hf.test_id = $test_id))
@@ -138,7 +146,8 @@ RETURN ciod.ciod_id AS ciod_id,
            macro_name: fgm.name,
            usage: hf.usage,
            module_type: hf.module_type,
-           conditional_statement: hf.conditional_statement
+           conditional_statement: hf.conditional_statement,
+           structured_condition_json: hf.structured_condition_json
        } END) AS func_group_macros
 """
 
@@ -165,6 +174,7 @@ RETURN m.module_id AS container_id,
            keyword: e.keyword,
            element_name: e.name,
            description: r.description,
+           structured_condition_json: r.structured_condition_json,
            link_to_standard: r.link_to_standard,
            external_reference_urls: r.external_reference_urls
        } END) AS elements
@@ -190,6 +200,7 @@ RETURN mc.macro_id AS container_id,
            keyword: e.keyword,
            element_name: e.name,
            description: r.description,
+           structured_condition_json: r.structured_condition_json,
            link_to_standard: r.link_to_standard,
            external_reference_urls: r.external_reference_urls
        } END) AS elements
@@ -215,6 +226,8 @@ RETURN e.tag_hex AS tag_hex,
        e.vm AS vm,
        e.is_retired AS is_retired,
        e.description AS description,
+       e.enumerated_values AS enumerated_values,
+       e.defined_terms AS defined_terms,
        CASE WHEN cp IS NOT NULL THEN {
            attribute_id: cp.attribute_id,
            tag: cp.tag,
@@ -236,7 +249,9 @@ RETURN e.tag_hex AS tag_hex,
            module_id: m.module_id,
            module_name: m.name,
            is_retired: coalesce(m.is_retired, false)
-       } END) AS defining_modules
+       } END) AS defining_modules,
+       collect(DISTINCT CASE WHEN u IS NOT NULL AND u.description IS NOT NULL
+           THEN u.description END) AS usage_descriptions
 LIMIT 1
 """
 
@@ -259,6 +274,8 @@ RETURN e.tag_hex AS tag_hex,
        e.vm AS vm,
        e.is_retired AS is_retired,
        e.description AS description,
+       e.enumerated_values AS enumerated_values,
+       e.defined_terms AS defined_terms,
        CASE WHEN cp IS NOT NULL THEN {
            attribute_id: cp.attribute_id,
            tag: cp.tag,
@@ -280,7 +297,9 @@ RETURN e.tag_hex AS tag_hex,
            module_id: m.module_id,
            module_name: m.name,
            is_retired: coalesce(m.is_retired, false)
-       } END) AS defining_modules
+       } END) AS defining_modules,
+       collect(DISTINCT CASE WHEN u IS NOT NULL AND u.description IS NOT NULL
+           THEN u.description END) AS usage_descriptions
 """
 
 _FETCH_CONFIDENTIALITY_PROFILE_BY_ATTR_ID_QUERY: LiteralString = """
@@ -322,6 +341,14 @@ RETURN toString(cg.cid) AS cid,
            code_value: coalesce(inc.code_value, c.code),
            code_meaning: coalesce(inc.code_meaning, c.display)
        } END) AS concepts
+LIMIT 1
+"""
+
+_FETCH_DICOM_DICTIONARY_VERSION_QUERY: LiteralString = """
+MATCH (sys:System)
+WHERE (($test_id IS NULL AND sys.test_id IS NULL) OR ($test_id IS NOT NULL AND sys.test_id = $test_id))
+  AND sys.dicom_dictionary_version IS NOT NULL
+RETURN sys.dicom_dictionary_version AS dictionary_version
 LIMIT 1
 """
 
@@ -421,6 +448,12 @@ def _build_element_requirement_specs(
         req_type = _resolve_module_usage(row.get("requirement_type"), default="None")
         description = _optional_nonempty_str(row.get("description"))
         conditional_statement = description if req_type.is_conditional else None
+        structured_condition = (
+            deserialize_structured_condition(row.get("structured_condition_json"))
+            or parse_structured_condition(description)
+            if req_type.is_conditional
+            else None
+        )
         ext_urls = tuple(
             cleaned
             for url in (row.get("external_reference_urls") or ())
@@ -434,6 +467,7 @@ def _build_element_requirement_specs(
                 keyword=_optional_nonempty_str(row.get("keyword")),
                 element_name=_optional_nonempty_str(row.get("element_name")),
                 description=description,
+                structured_condition=structured_condition,
                 conditional_statement=conditional_statement,
                 standard_url=_optional_nonempty_str(row.get("link_to_standard")),
                 external_reference_urls=ext_urls,
@@ -497,6 +531,19 @@ def _build_defining_modules(
     return tuple(by_id[key] for key in sorted(by_id))
 
 
+def _normalize_string_tuple(raw: Any) -> tuple[str, ...]:
+    if not raw or isinstance(raw, (str, bytes)):
+        return ()
+    items: list[str] = []
+    seen: set[str] = set()
+    for val in raw:
+        cleaned = _optional_nonempty_str(val)
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            items.append(cleaned)
+    return tuple(items)
+
+
 def _build_element_dictionary_entry(
     row: dict[str, Any],
     *,
@@ -507,6 +554,7 @@ def _build_element_dictionary_entry(
     formatted_tag = _optional_nonempty_str(row.get("tag")) or (
         f"({tag_hex[:4]},{tag_hex[4:]})" if len(tag_hex) == 8 else None
     )
+    allowed_vrs = _parse_allowed_vrs(row.get("vr"))
     raw_profile = row.get("confidentiality_profile") or profile_override
     conf_profile = _build_confidentiality_profile(raw_profile if isinstance(raw_profile, dict) else None)
     raw_defining_modules = row.get("defining_modules")
@@ -515,15 +563,25 @@ def _build_element_dictionary_entry(
         if isinstance(raw_defining_modules, Sequence) and not isinstance(raw_defining_modules, str)
         else None
     )
+
+    enumerated_values = _normalize_string_tuple(row.get("enumerated_values"))
+    defined_terms = _normalize_string_tuple(row.get("defined_terms"))
+    if not enumerated_values and not defined_terms:
+        raw_descs = row.get("usage_descriptions")
+        if isinstance(raw_descs, Sequence) and not isinstance(raw_descs, str):
+            enumerated_values, defined_terms = aggregate_global_element_value_domain(raw_descs, allowed_vrs)
+
     return ElementDictionaryEntry(
         tag=tag_hex,
         formatted_tag=formatted_tag,
         keyword=str(row.get("keyword") or "").strip(),
         name=_optional_nonempty_str(row.get("name")),
-        allowed_vrs=_parse_allowed_vrs(row.get("vr")),
+        allowed_vrs=allowed_vrs,
         vm_spec=str(row.get("vm") or "").strip(),
         is_retired=bool(row.get("is_retired")),
         description=_optional_nonempty_str(row.get("description")),
+        enumerated_values=enumerated_values,
+        defined_terms=defined_terms,
         ps315_confidentiality_basic=bool(conf_profile is not None and conf_profile.basic_profile),
         confidentiality_profile=conf_profile,
         defining_modules=defining_modules,
@@ -567,13 +625,22 @@ def _build_ciod_specification(
     for row in raw_modules or ():
         if not row or not row.get("module_id"):
             continue
+        usage = _resolve_module_usage(row.get("usage"))
+        cond_stmt = _optional_nonempty_str(row.get("conditional_statement"))
+        structured_condition = (
+            deserialize_structured_condition(row.get("structured_condition_json"))
+            or parse_structured_condition(cond_stmt)
+            if usage.is_conditional
+            else None
+        )
         modules_list.append(
             ModuleUsageSpec(
                 module_id=str(row["module_id"]),
                 module_name=str(row.get("module_name") or row["module_id"]),
                 information_entity=str(row.get("information_entity") or ""),
-                usage=_resolve_module_usage(row.get("usage")),
-                conditional_statement=row.get("conditional_statement"),
+                usage=usage,
+                structured_condition=structured_condition,
+                conditional_statement=cond_stmt,
             )
         )
     modules_list.sort(key=lambda item: (item.information_entity, item.module_id))
@@ -584,13 +651,22 @@ def _build_ciod_specification(
             continue
         raw_scope = row.get("module_type")
         scope = str(raw_scope).strip() if raw_scope and str(raw_scope).strip() else _DEFAULT_FUNC_GROUP_SCOPE
+        usage = _resolve_module_usage(row.get("usage"))
+        cond_stmt = _optional_nonempty_str(row.get("conditional_statement"))
+        structured_condition = (
+            deserialize_structured_condition(row.get("structured_condition_json"))
+            or parse_structured_condition(cond_stmt)
+            if usage.is_conditional
+            else None
+        )
         macros_list.append(
             FuncGroupMacroSpec(
                 macro_id=str(row["macro_id"]),
                 macro_name=str(row.get("macro_name") or row["macro_id"]),
-                usage=_resolve_module_usage(row.get("usage")),
+                usage=usage,
                 scope=scope,
-                conditional_statement=row.get("conditional_statement"),
+                structured_condition=structured_condition,
+                conditional_statement=cond_stmt,
             )
         )
     macros_list.sort(key=lambda item: item.macro_id)
@@ -679,9 +755,29 @@ class DicomDictionaryService:
         available = len(missing_labels) == 0
         detail = None if available else f"Empty DICOM dictionary node label(s): {', '.join(missing_labels)}"
 
+        dictionary_version = _DEFAULT_DICTIONARY_VERSION
+        if available:
+            ver_res = await tx.run(_FETCH_DICOM_DICTIONARY_VERSION_QUERY, {"test_id": norm_test_id})
+            ver_rows = await ver_res.data()
+            stored_version = (
+                _optional_nonempty_str(ver_rows[0].get("dictionary_version"))
+                if ver_rows and isinstance(ver_rows[0], dict)
+                else None
+            )
+            configured_version = _optional_nonempty_str(self._settings.DICOM_DICTIONARY_VERSION)
+            if stored_version:
+                dictionary_version = stored_version
+            elif configured_version:
+                dictionary_version = configured_version
+            else:
+                dictionary_version = (
+                    f"gosmart-ds-{self._settings.APP_VERSION}"
+                    f"-el{counts.get('DicomElement', 0)}-ciod{counts.get('DicomCIOD', 0)}"
+                )
+
         return {
             "available": available,
-            "dictionary_version": _DEFAULT_DICTIONARY_VERSION,
+            "dictionary_version": dictionary_version,
             "counts": counts,
             "missing_labels": missing_labels,
             "detail": detail,

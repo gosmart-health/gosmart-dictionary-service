@@ -73,6 +73,7 @@ Configuration is loaded from `.env` (and environment variables prefixed with `GO
 | `GOSMART_DS_HOST` | `0.0.0.0` | FastAPI host binding |
 | `GOSMART_DS_PORT` | `8081` | FastAPI HTTP port |
 | `GOSMART_DS_RELOAD` | `true` | Uvicorn auto-reload |
+| `GOSMART_DS_DICOM_DICTIONARY_VERSION` | *(unset)* | Optional DICOM standard edition label reported by `/api/v1/dicom/health` (e.g., `2024a`; overrides graph fingerprint fallback when `:System.dicom_dictionary_version` is unset) |
 | `GOSMART_DS_DEV_MODE` | `false` | Allow startup if Neo4j is unreachable; enables local verification link fallback when `GOSMART_DS_BREVO_API_KEY` is unset |
 | `GOSMART_DS_MCP_ENABLED` | `true` | Mount Model Context Protocol (MCP) Streamable HTTP and SSE transports on FastAPI |
 | `GOSMART_DS_MCP_MOUNT_PATH` | `/mcp` | FastAPI mount path for Streamable HTTP MCP transport (serves both `/mcp` and `/mcp/` without redirect) |
@@ -149,7 +150,7 @@ uv run gosmart-ds bootstrap
 uv run gosmart-ds ingest-dicom --source-dir ./data-source/dicom --dry-run
 
 # Ingest DICOM standard dictionary into Neo4j (indexed by Neo4j Lucene full-text indexes; semantic reranking runs in memory at query time)
-uv run gosmart-ds ingest-dicom --source-dir ./data-source/dicom --bootstrap
+uv run gosmart-ds ingest-dicom --source-dir ./data-source/dicom --bootstrap --dictionary-version 2024a
 
 # Validate OHDSI Athena clinical terms CSVs (dry run — zero DB writes)
 uv run gosmart-ds ingest-clinical-terms --source-dir ./data-source/clinical-terms --profile full --dry-run
@@ -267,10 +268,10 @@ Example MCP client configuration (Streamable HTTP or local `stdio`):
   - Auth & API Keys: `/api/v1/auth/register`, `/api/v1/auth/verify-email`, `/api/v1/auth/login`, `/api/v1/auth/me`, `/api/v1/auth/keys`
   - AI Chat: `POST /api/v1/chat` (supports `scope` = `auto` | `clinical` | `dicom`, `include_related`, NLU routing metadata, warnings, drill-down citations, `quota` metadata, and `X-RateLimit-*` / `429 Retry-After` headers; authenticated via session cookie, JWT Bearer token, or `X-API-Key`)
   - DICOM Dictionary *(shared `models.dictionary` contracts, optional auth via `X-API-Key` / Bearer JWT / cookie)*:
-    - `GET /api/v1/dicom/health` (`DictionaryServiceStatus` — verifies Neo4j node count `> 0` across all 7 DICOM node labels)
-    - `GET /api/v1/dicom/ciods/{sop_class_uid}` (`CiodSpecification` — resolves a SOP Class UID or case-insensitive `DicomCIOD` name/regex to its Composite IOD, Modules, and Functional Group Macros via Neo4j)
-    - `GET /api/v1/dicom/containers/{container_id}/elements` (`list[ElementRequirementSpec]` — returns attribute requirement rules for a `DicomModule` or `DicomMacro` container; supports optional `?container_type=module|macro` qualifier)
-    - `GET /api/v1/dicom/elements/{tag}` (`ElementDictionaryEntry` — returns normative PS3.6 Data Element metadata, PS3.3 defining module references in `defining_modules`, and PS3.15 confidentiality profile flags for a tag, including repeating-group resolution)
+    - `GET /api/v1/dicom/health` (`DictionaryServiceStatus` — verifies Neo4j node count `> 0` across all 7 DICOM node labels and resolves `dictionary_version` via `:System.dicom_dictionary_version` → `GOSMART_DS_DICOM_DICTIONARY_VERSION` → deterministic healthy graph fingerprint)
+    - `GET /api/v1/dicom/ciods/{sop_class_uid}` (`CiodSpecification` — resolves a SOP Class UID or case-insensitive `DicomCIOD` name/regex to its Composite IOD, Modules, and Functional Group Macros via Neo4j, including machine-readable `structured_condition` ASTs for tag-anchored `C` rules)
+    - `GET /api/v1/dicom/containers/{container_id}/elements` (`list[ElementRequirementSpec]` — returns attribute requirement rules for a `DicomModule` or `DicomMacro` container with machine-readable `structured_condition` ASTs for tag-anchored `1C`/`2C` rules; supports optional `?container_type=module|macro` qualifier)
+    - `GET /api/v1/dicom/elements/{tag}` (`ElementDictionaryEntry` — returns normative PS3.6 Data Element metadata, globally consistent `enumerated_values`/`defined_terms`, PS3.3 defining module references in `defining_modules`, and PS3.15 confidentiality profile flags for a tag, including repeating-group resolution)
     - `GET /api/v1/dicom/context-groups/{cid}` (`ContextGroupSpecification` — queries `DicomContextGroup` and `[:INCLUDES_CONCEPT]` concepts by CID; returns HTTP `404` when a CID is not yet ingested)
   - MCP Streamable HTTP: `POST /mcp` (and `/mcp/`)
   - MCP SSE: `GET /mcp-sse/sse` & `POST /mcp-sse/messages/`

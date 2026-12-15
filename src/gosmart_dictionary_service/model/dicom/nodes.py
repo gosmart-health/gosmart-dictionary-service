@@ -74,6 +74,14 @@ class DicomElementNode(DicomAuditableNode):
         default="",
         description="Optional plain-text normative summary (HTML stripped)",
     )
+    enumerated_values: list[str] = Field(
+        default_factory=list,
+        description="Globally consistent DICOM PS3.3 Enumerated Values (empty when module-varying or unrestricted)",
+    )
+    defined_terms: list[str] = Field(
+        default_factory=list,
+        description="Globally aggregated DICOM PS3.3 Defined Terms (empty when closed Enumerated Values apply)",
+    )
     coding_key: str = Field(
         default="",
         description="Precomputed canonical coding key: '<system_uri>|<tag_hex>'",
@@ -129,6 +137,8 @@ class DicomElementNode(DicomAuditableNode):
         seed: DicomAttributeSeed,
         *,
         description: str = "",
+        enumerated_values: Optional[list[str]] = None,
+        defined_terms: Optional[list[str]] = None,
         test_id: Optional[str] = None,
         **audit_kwargs: Any,
     ) -> "DicomElementNode":
@@ -142,6 +152,8 @@ class DicomElementNode(DicomAuditableNode):
             vm=seed.value_multiplicity,
             is_retired=seed.retired,
             description=description,
+            enumerated_values=list(enumerated_values or ()),
+            defined_terms=list(defined_terms or ()),
             test_id=test_id,
             **audit_kwargs,
         )

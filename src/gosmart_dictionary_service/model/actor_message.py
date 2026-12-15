@@ -24,6 +24,10 @@ class DicomIngestMessage(BaseModel):
     batch_size: int = Field(default=1000, gt=0, description="Neo4j UNWIND MERGE batch size")
     acted_by: str = Field(default="dicom_ingestor", description="Audit actor identifier")
     test_id: Optional[str] = Field(default=None, description="Optional test isolation identifier")
+    dictionary_version: Optional[str] = Field(
+        default=None,
+        description="Optional DICOM standard edition label (e.g. '2024a') stamped onto :System",
+    )
     ensure_schema: bool = Field(default=True, description="Apply Neo4j DDL schema before ingesting")
     bootstrap_system: bool = Field(
         default=False,
@@ -52,7 +56,7 @@ class DicomIngestMessage(BaseModel):
             raise ValueError("source_dir must be a non-empty path string.")
         return v.strip()
 
-    @field_validator("test_id", mode="before")
+    @field_validator("test_id", "dictionary_version", mode="before")
     @classmethod
     def _normalize_optional_str(cls, v: Any) -> Optional[str]:
         if v is None:
