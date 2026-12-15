@@ -50,6 +50,14 @@ from gosmart_dictionary_service.model.dicom.seed import (
     DicomReferencesSeed,
     DicomSopClassSeed,
 )
+from gosmart_dictionary_service.model.dicom.spec_parser import (
+    aggregate_global_element_value_domain,
+    deserialize_structured_condition,
+    detect_dicom_edition_from_references,
+    parse_description_value_domain,
+    parse_structured_condition,
+    serialize_structured_condition,
+)
 
 __all__ = [
     # Constants, enums, and normalization helpers
@@ -98,4 +106,11 @@ __all__ = [
     "UsesElementRelation",
     "HasConfidentialityProfileRelation",
     "ReferencesStandardRelation",
+    # Deterministic spec parsers
+    "parse_structured_condition",
+    "serialize_structured_condition",
+    "deserialize_structured_condition",
+    "parse_description_value_domain",
+    "aggregate_global_element_value_domain",
+    "detect_dicom_edition_from_references",
 ]

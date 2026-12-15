@@ -94,6 +94,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ingest_parser.add_argument("--batch-size", type=int, default=1000, help="Neo4j UNWIND batch size (default: 1000)")
     ingest_parser.add_argument("--acted-by", default="cli_dicom_ingestor", help="Audit actor identifier")
     ingest_parser.add_argument("--test-id", default=None, help="Optional test_id for isolated test runs")
+    ingest_parser.add_argument(
+        "--dictionary-version",
+        default=None,
+        help="Optional DICOM standard edition label (e.g. '2024a') stamped onto :System",
+    )
     ingest_parser.add_argument("--bootstrap", action="store_true", help="Bootstrap System/Group/LLM_Config first")
     ingest_parser.add_argument("--no-schema", action="store_true", help="Skip applying Neo4j DDL schema first")
     ingest_parser.add_argument("--no-references", action="store_true", help="Skip ingesting references.json nodes")
@@ -267,6 +272,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 batch_size=args.batch_size,
                 acted_by=args.acted_by,
                 test_id=args.test_id,
+                dictionary_version=args.dictionary_version,
                 ensure_schema=not args.no_schema,
                 bootstrap_system=args.bootstrap,
                 include_references=not args.no_references,

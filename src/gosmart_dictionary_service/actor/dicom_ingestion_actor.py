@@ -99,6 +99,7 @@ class DicomIngestionActor(pykka.ThreadingActor):
                 batch_size=ingest_req.batch_size,
                 acted_by=ingest_req.acted_by,
                 test_id=ingest_req.test_id,
+                dictionary_version=ingest_req.dictionary_version,
                 ensure_schema=ingest_req.ensure_schema,
                 bootstrap_system=ingest_req.bootstrap_system,
                 include_references=ingest_req.include_references,

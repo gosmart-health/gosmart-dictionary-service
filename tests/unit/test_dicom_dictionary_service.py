@@ -6,7 +6,7 @@ from typing import Any, Awaitable, Callable
 from unittest.mock import AsyncMock
 
 import pytest
-from models.dictionary import DefiningModuleRef, module_usage
+from models.dictionary import ConditionExpr, ConditionOperator, DefiningModuleRef, module_usage
 
 from gosmart_dictionary_service.core.config import Settings
 from gosmart_dictionary_service.db.neo4j import Neo4jClient, neo4j_client
@@ -96,17 +96,17 @@ def test_dicom_dictionary_service_defaults_and_injection() -> None:
 @pytest.mark.anyio
 async def test_get_health_all_required_nodes_nonzero_returns_available_true() -> None:
     rows = [{"label": label, "count": idx + 1} for idx, label in enumerate(_REQUIRED_DICOM_NODE_LABELS)]
-    fake_tx = _FakeAsyncTx(rows)
+    fake_tx = _FakeAsyncTx(batches=[rows, [{"dictionary_version": "2024a"}]])
     fake_neo4j = _FakeReadNeo4jClient(fake_tx)
     svc = DicomDictionaryService(neo4j=fake_neo4j, settings=make_test_settings(DEV_MODE=True))
 
     status = await svc.get_health(test_id="  test_health_ok  ")
 
     assert status.available is True
-    assert status.dictionary_version == "unknown"
+    assert status.dictionary_version == "2024a"
     assert status.detail is None
     assert len(fake_neo4j.read_calls) == 1
-    assert len(fake_tx.executed_queries) == 1
+    assert len(fake_tx.executed_queries) == 2
 
     query, params = fake_tx.executed_queries[0]
     assert params == {"test_id": "test_health_ok"}
@@ -114,6 +114,31 @@ async def test_get_health_all_required_nodes_nonzero_returns_available_true() ->
         assert f"MATCH (n:{label})" in query
         assert f"RETURN '{label}' AS label, count(n) AS count" in query
     assert "DicomCIOD" in query
+    assert "sys.dicom_dictionary_version" in fake_tx.executed_queries[1][0]
+
+
+@pytest.mark.anyio
+async def test_get_health_dictionary_version_fallback_tiers() -> None:
+    rows = [{"label": label, "count": 10 if label == "DicomElement" else 3} for label in _REQUIRED_DICOM_NODE_LABELS]
+
+    # Tier 2: Settings.DICOM_DICTIONARY_VERSION when :System has no version property
+    svc_cfg = DicomDictionaryService(
+        neo4j=_FakeReadNeo4jClient(_FakeAsyncTx(batches=[rows, []])),
+        settings=make_test_settings(DEV_MODE=True, DICOM_DICTIONARY_VERSION="2024b"),
+    )
+    status_cfg = await svc_cfg.get_health()
+    assert status_cfg.available is True
+    assert status_cfg.dictionary_version == "2024b"
+
+    # Tier 3: Deterministic healthy graph fingerprint when neither Neo4j nor Settings specifies edition
+    settings_default = make_test_settings(DEV_MODE=True, DICOM_DICTIONARY_VERSION=None)
+    svc_fp = DicomDictionaryService(
+        neo4j=_FakeReadNeo4jClient(_FakeAsyncTx(batches=[rows, []])),
+        settings=settings_default,
+    )
+    status_fp = await svc_fp.get_health()
+    assert status_fp.available is True
+    assert status_fp.dictionary_version == f"gosmart-ds-{settings_default.APP_VERSION}-el10-ciod3"
 
 
 @pytest.mark.anyio
@@ -204,7 +229,9 @@ async def test_get_ciod_specification_by_exact_uid_returns_spec() -> None:
                 "module_name": "Image Plane",
                 "information_entity": "Image",
                 "usage": "C",
-                "conditional_statement": "Required if present",
+                "conditional_statement": (
+                    "Required if Photometric Interpretation (0028,0004) has a value of PALETTE COLOR"
+                ),
             },
         ],
         "func_group_macros": [
@@ -218,9 +245,14 @@ async def test_get_ciod_specification_by_exact_uid_returns_spec() -> None:
             {
                 "macro_id": "frame-content",
                 "macro_name": "Frame Content",
-                "usage": "U",
+                "usage": "C",
                 "module_type": None,
-                "conditional_statement": None,
+                "conditional_statement": "Required if Multi-energy CT Acquisition (0018,9361) is YES.",
+                "structured_condition_json": ConditionExpr(
+                    operator=ConditionOperator.TAG_EQUALS,
+                    tag="00189361",
+                    value="YES",
+                ).model_dump_json(),
             },
         ],
     }
@@ -240,10 +272,22 @@ async def test_get_ciod_specification_by_exact_uid_returns_spec() -> None:
     assert res.value.ciod_name == "CT Image"
     assert [m.module_id for m in res.value.modules] == ["image-plane", "patient"]
     assert res.value.modules[0].usage == module_usage["C"]
+    assert res.value.modules[0].structured_condition == ConditionExpr(
+        operator=ConditionOperator.TAG_EQUALS,
+        tag="00280004",
+        value="PALETTE COLOR",
+    )
     assert res.value.modules[1].usage == module_usage["M"]
+    assert res.value.modules[1].structured_condition is None
     assert [fgm.macro_id for fgm in res.value.func_group_macros] == ["frame-content", "pixel-measures"]
     assert res.value.func_group_macros[0].scope == "SHARED_OR_PER_FRAME"
+    assert res.value.func_group_macros[0].structured_condition == ConditionExpr(
+        operator=ConditionOperator.TAG_EQUALS,
+        tag="00189361",
+        value="YES",
+    )
     assert res.value.func_group_macros[1].scope == "Multi-frame"
+    assert res.value.func_group_macros[1].structured_condition is None
 
     assert len(fake_tx.executed_queries) == 1
     query, params = fake_tx.executed_queries[0]
@@ -504,7 +548,7 @@ async def test_get_container_elements_resolves_module_and_collision_hint() -> No
                 "requirement_type": "1C",
                 "keyword": "SamplesPerPixel",
                 "element_name": "Samples per Pixel",
-                "description": "Required if pixel data is present.",
+                "description": "Required if Window Center (0028,1050) is present.",
                 "link_to_standard": "https://dicom.nema.org/ps3.3#table_C.7-11c",
                 "external_reference_urls": [],
             },
@@ -527,13 +571,15 @@ async def test_get_container_elements_resolves_module_and_collision_hint() -> No
     assert first.tag == "00280002"
     assert first.requirement_type == module_usage["1C"]
     assert first.requirement_type.is_conditional is True
-    assert first.conditional_statement == "Required if pixel data is present."
-    assert first.description == "Required if pixel data is present."
+    assert first.conditional_statement == "Required if Window Center (0028,1050) is present."
+    assert first.description == "Required if Window Center (0028,1050) is present."
+    assert first.structured_condition == ConditionExpr(operator=ConditionOperator.TAG_PRESENT, tag="00281050")
 
     assert second.tag == "00280004"
     assert second.requirement_type == module_usage["1"]
     assert second.requirement_type.is_required is True
     assert second.conditional_statement is None
+    assert second.structured_condition is None
     assert second.external_reference_urls == ("https://dicom.nema.org/ps3.3#sect_C.7.6.3.1.2",)
 
     assert len(fake_tx.executed_queries) == 1
@@ -788,6 +834,57 @@ async def test_get_element_dictionary_entry_without_defining_modules_defaults_em
     assert res.status == STATUS_OK
     assert res.value is not None
     assert res.value.defining_modules == ()
+
+
+@pytest.mark.anyio
+async def test_get_element_dictionary_entry_resolves_enumerated_values_and_defined_terms() -> None:
+    # Query-time fallback from usage_descriptions when persisted arrays are empty
+    sex_row = {
+        "tag_hex": "00100040",
+        "tag": "(0010,0040)",
+        "keyword": "PatientSex",
+        "name": "Patient's Sex",
+        "vr": "CS",
+        "vm": "1",
+        "is_retired": False,
+        "description": "",
+        "enumerated_values": [],
+        "defined_terms": [],
+        "confidentiality_profile": None,
+        "defining_modules": [{"module_id": "patient", "module_name": "Patient", "is_retired": False}],
+        "usage_descriptions": [
+            "Sex of the named Patient.\nEnumerated Values:\nM\nmale\nF\nfemale\nO\nother",
+        ],
+    }
+    svc_sex = DicomDictionaryService(neo4j=_FakeReadNeo4jClient(_FakeAsyncTx(batches=[[sex_row]])))
+    res_sex = await svc_sex.get_element_dictionary_entry("00100040")
+    assert res_sex.status == STATUS_OK
+    assert res_sex.value is not None
+    assert res_sex.value.enumerated_values == ("M", "F", "O")
+    assert res_sex.value.defined_terms == ()
+
+    # Persisted arrays on DicomElement take precedence directly
+    persisted_row = {
+        "tag_hex": "00180021",
+        "tag": "(0018,0021)",
+        "keyword": "SequenceVariant",
+        "name": "Sequence Variant",
+        "vr": "CS",
+        "vm": "1-n",
+        "is_retired": False,
+        "description": "",
+        "enumerated_values": [],
+        "defined_terms": ["SK", "MTC", "NONE"],
+        "confidentiality_profile": None,
+        "defining_modules": [],
+        "usage_descriptions": [],
+    }
+    svc_sv = DicomDictionaryService(neo4j=_FakeReadNeo4jClient(_FakeAsyncTx(batches=[[persisted_row]])))
+    res_sv = await svc_sv.get_element_dictionary_entry("00180021")
+    assert res_sv.status == STATUS_OK
+    assert res_sv.value is not None
+    assert res_sv.value.enumerated_values == ()
+    assert res_sv.value.defined_terms == ("SK", "MTC", "NONE")
 
 
 def test_build_defining_modules_deduplicates_sorts_and_normalizes() -> None:
