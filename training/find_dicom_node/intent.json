@@ -1,0 +1,7 @@
+{
+  "name": "find_dicom_node",
+  "label": "FIND_DICOM_NODE",
+  "description": "Look up DICOM standard dictionary graph nodes by type (DicomCIOD, DicomModule, DicomMacro, DicomSOPClass, DicomConfidentialityProfile, DicomElement).",
+  "min_confidence": 0.6,
+  "required_fields": ["node_type"]
+}
