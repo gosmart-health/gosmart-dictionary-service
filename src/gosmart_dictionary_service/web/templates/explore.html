@@ -3,6 +3,8 @@
   {% if seed_citation %}{{ seed_citation.identifier }} — Ontology Explorer — {{ app_name }}{% else %}Ontology Explorer — {{ app_name }}{% endif %}
 {% endblock %}
 
+{% block container_class %}{% if explore_mode == 'graph' and seed %}container-wide{% endif %}{% endblock %}
+
 {% block content %}
 <section class="card">
   <div class="chat-header">
@@ -107,6 +109,52 @@
 </section>
 
 {% if seed and seed_citation %}
+  {% if explore_mode == 'graph' %}
+    <section class="card graph-explorer-card">
+      <div class="explore-entity-header graph-explorer-header">
+        <div>
+          <div class="btn-row" style="margin-bottom:0.3rem;">
+            <span class="pill pill-schema">
+              {{ seed_citation.vocabulary or (seed_citation.entity_type | replace('Dicom', 'DICOM ')) }}
+            </span>
+            <span class="mono" style="font-weight:700;font-size:1rem;">{{ seed_citation.identifier }}</span>
+            {% if seed_citation.retired %}
+              <span class="pill pill-revoked">Deprecated / Retired</span>
+            {% else %}
+              <span class="pill pill-active">Active</span>
+            {% endif %}
+            <span class="pill pill-info" title="1-hop & 2-hop neighborhood available for traversal">
+              Seed Neighborhood: {{ graph_node_count }} node{% if graph_node_count != 1 %}s{% endif %} · {{ graph_edge_count }} edge{% if graph_edge_count != 1 %}s{% endif %}
+            </span>
+          </div>
+          <h2 style="margin-bottom:0.15rem;">{{ seed_citation.name }}</h2>
+          <div class="muted" style="font-size:0.82rem;">
+            Single-click a node or edge to inspect · Double-click a node (or use Inspector) to expand neighbors
+          </div>
+        </div>
+
+        <div class="btn-row">
+          {% if table_mode_url %}
+            <a href="{{ table_mode_url }}" class="btn btn-secondary btn-sm">Table View</a>
+          {% endif %}
+          {% if ask_chat_url %}
+            <a href="{{ ask_chat_url }}" class="btn btn-primary btn-sm">Ask AI Chat &rarr;</a>
+          {% endif %}
+        </div>
+      </div>
+
+      {% if graph_payload_json %}
+        <div id="entity-graph-data" hidden data-graph-payload="{{ graph_payload_json }}"></div>
+      {% endif %}
+
+      <div id="graph-explorer-root" class="graph-explorer-root">
+        <div class="graph-loading-placeholder">
+          <span class="loading-spinner loading-spinner-sm" aria-hidden="true"></span>
+          <span>Initializing Ontology Graph Explorer&hellip;</span>
+        </div>
+      </div>
+    </section>
+  {% else %}
   <section class="card">
     <div class="explore-entity-header">
       <div>
@@ -129,8 +177,11 @@
       </div>
 
       <div class="btn-row">
+        {% if graph_mode_url %}
+          <a href="{{ graph_mode_url }}" class="btn btn-primary btn-sm">Explore Graph</a>
+        {% endif %}
         {% if ask_chat_url %}
-          <a href="{{ ask_chat_url }}" class="btn btn-primary btn-sm">Ask AI Chat about this entity &rarr;</a>
+          <a href="{{ ask_chat_url }}" class="btn btn-secondary btn-sm">Ask AI Chat about this entity &rarr;</a>
         {% endif %}
       </div>
     </div>
@@ -315,6 +366,7 @@
       </p>
     </section>
   {% endif %}
+  {% endif %}
 
 {% elif search_hits %}
   <section class="card">
@@ -377,7 +429,8 @@
               </td>
               <td>
                 <div class="citation-actions">
-                  <a href="{{ c.drilldown_url }}" class="btn btn-primary btn-xs">Drill Down</a>
+                  <a href="{{ c.graph_url or (c.drilldown_url ~ '&mode=graph') }}" class="btn btn-primary btn-xs">Explore Graph</a>
+                  <a href="{{ c.drilldown_url }}" class="btn btn-secondary btn-xs">Drill Down</a>
                   {% if c.macro %}
                     <button
                       type="button"
@@ -410,4 +463,12 @@
     </p>
   </section>
 {% endif %}
+{% endblock %}
+
+{% block extra_scripts %}
+  {% if explore_mode == 'graph' and seed %}
+    <script src="/static/vendor/cytoscape.min.js" defer></script>
+    <script src="/static/vendor/mithril.min.js" defer></script>
+    <script src="/static/explore_graph.js" defer></script>
+  {% endif %}
 {% endblock %}

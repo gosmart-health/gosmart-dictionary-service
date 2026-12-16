@@ -1740,6 +1740,7 @@ class SearchService:
                 entity_type=seed.entity_type,
                 code=seed.coding.code,
                 display=seed.coding.display,
+                system=seed.coding.system or None,
                 vocabulary=seed_vocab,
                 is_seed=True,
                 drilldown_url=seed_url,
@@ -1748,6 +1749,7 @@ class SearchService:
             )
         }
         edges: List[GraphEdgeView] = []
+        seen_edge_ids: Dict[str, int] = {}
 
         for rel in seed.related:
             rel_vocab = str(rel.properties["vocabulary"]) if rel.properties.get("vocabulary") else None
@@ -1763,6 +1765,7 @@ class SearchService:
                     entity_type=rel.entity_type,
                     code=rel.coding.code,
                     display=rel.coding.display,
+                    system=rel.coding.system or None,
                     vocabulary=rel_vocab,
                     is_seed=False,
                     drilldown_url=rel_url,
@@ -1787,11 +1790,20 @@ class SearchService:
                     edge_props[key] = rel.properties[key]
             if rel.shared_axes:
                 edge_props["shared_axes"] = list(rel.shared_axes)
+            predicate = rel.relationship_id or rel.relation_reason.value
+            base_edge_id = f"{src_id}|{predicate}|{dst_id}"
+            path_val = edge_props.get("path")
+            if path_val:
+                base_edge_id = f"{base_edge_id}|{path_val}"
+            occ = seen_edge_ids.get(base_edge_id, 0)
+            seen_edge_ids[base_edge_id] = occ + 1
+            edge_id = base_edge_id if occ == 0 else f"{base_edge_id}#{occ}"
             edges.append(
                 GraphEdgeView(
+                    id=edge_id,
                     source_id=src_id,
                     target_id=dst_id,
-                    predicate=rel.relationship_id or rel.relation_reason.value,
+                    predicate=predicate,
                     category=rel.relation_reason,
                     direction=rel.direction,
                     properties=edge_props,

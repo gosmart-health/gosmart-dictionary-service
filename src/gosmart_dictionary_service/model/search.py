@@ -359,6 +359,7 @@ class GraphNodeView(BaseModel):
     entity_type: SearchEntityType = Field(..., description="Neo4j label of the node")
     code: str = Field(..., description="Canonical code, DICOM tag_hex, slug, or UID")
     display: str = Field(..., description="Human-readable display name")
+    system: Optional[str] = Field(default=None, description="Canonical FHIR CodeSystem URI")
     vocabulary: Optional[str] = Field(default=None, description="Clinical vocabulary when applicable")
     is_seed: bool = Field(default=False, description="True for the inspected center seed node")
     drilldown_url: str = Field(..., description="Relative /explore URL to drill into this node")
@@ -369,6 +370,7 @@ class GraphNodeView(BaseModel):
 class GraphEdgeView(BaseModel):
     """Graph-UI-ready directed edge descriptor linking two ``GraphNodeView`` entries."""
 
+    id: str = Field(default="", description="Deterministic edge identifier for idempotent graph merging")
     source_id: str = Field(..., description="Source node UUIDv5 id")
     target_id: str = Field(..., description="Target node UUIDv5 id")
     predicate: str = Field(..., description="Relationship predicate (e.g. IS_A, MAPS_TO, USES_ELEMENT)")
