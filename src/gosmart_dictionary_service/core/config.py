@@ -35,7 +35,7 @@ class Settings(BaseSettings):
 
     # Server Core Settings
     APP_NAME: str = Field(default="GoSmart DS", description="Application Name")
-    APP_VERSION: str = Field(default="0.3.0", description="API Version")
+    APP_VERSION: str = Field(default="0.4.0", description="API Version")
     DICOM_DICTIONARY_VERSION: Optional[str] = Field(
         default=None,
         description="Optional DICOM standard edition reported by /api/v1/dicom/health (e.g. '2024a')",

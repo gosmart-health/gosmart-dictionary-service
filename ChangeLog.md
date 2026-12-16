@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
+### Added
+- **Interactive Ontology & Dictionary Graph Explorer (`/explore?mode=graph`)**:
+  - Added an interactive, Neo4j Browser-style desktop graph exploration mode powered by vendored **Cytoscape.js 3.30.4** and **Mithril.js 2.2.12** (`web/static/vendor/`, zero npm/build pipeline, works offline) with a split-pane canvas and right-hand Inspector panel (`web/static/explore_graph.js`, `web/static/style.css`).
+  - Added **Explore Graph** buttons on both `/explore` Search Result rows and the Entity Detail header, toggling cleanly between `Table View` and `Graph Explorer` (`mode=graph`).
+  - Implemented focused single-node-at-a-time traversal: configurable **Expand width** defaulting to `1 (single)`, searchable **Connected Neighbors** list in the Inspector with per-neighbor `+ Add` / `Focus` controls, single-click node/edge inspection, double-click expansion, and a **Collapse chain on re-click** checkbox mode (plus Inspector **Collapse Chain** button) that recursively hides descendant branches when backtracking.
+  - Added relationship category filter pills (`Hierarchy`, `Crosswalks`, `Attributes`, `DICOM`), layout switcher (`Force (CoSE)`, `Concentric`, `Hierarchy`), zoom/fit/reset controls, and live Light/Dark theme synchronization.
+- **Unmetered Graph Neighborhood REST API**:
+  - Added `GET /api/v1/explore/neighborhood` (`api/v1/endpoints/explore.py`) returning 1-hop/2-hop `EntityNeighborhood` JSON by `id` or `code`/`vocab`/`entity_type` (authenticated via session cookie, Bearer JWT, or `X-API-Key`; unmetered).
+  - Enriched `GraphNodeView` with canonical FHIR CodeSystem URI (`system`) and `GraphEdgeView` with deterministic edge `id` for idempotent multi-hop graph merging.
+  - Added isolated unit test suite (`tests/unit/test_explore_graph.py`).
+- **DICOM Structured Conditions, Value Domains & Dictionary Versioning (#25)**:
+  - Added machine-readable `structured_condition` ASTs for tag-anchored `C` rules, value domain projections, and deterministic DICOM dictionary versioning (`DicomDictionaryService`, `spec_parser.py`).
+- **Docker Build & Multi-Arch Release Workflow (#23)**:
+  - Added Dockerfile and multi-architecture container release workflow.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added
@@ -85,7 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Isolated unit test suite (`tests/unit`, 173 tests) and offline-aware Neo4j integration test suite (`tests/integration`).
   - Zensical documentation site (`docs/zensical/`), architecture design notes (`docs/design_notes/`), and interactive Jupyter playgrounds (`notebooks/`).
 
-[Unreleased]: https://github.com/gosmart-health/gosmart-dictionary-service/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/gosmart-health/gosmart-dictionary-service/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/gosmart-health/gosmart-dictionary-service/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/gosmart-health/gosmart-dictionary-service/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/gosmart-health/gosmart-dictionary-service/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/gosmart-health/gosmart-dictionary-service/releases/tag/v0.1.0

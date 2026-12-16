@@ -277,7 +277,7 @@ Example MCP client configuration (Streamable HTTP or local `stdio`):
   - Log In: <http://127.0.0.1:8081/login>
   - API Key Management & MCP Client Setup: <http://127.0.0.1:8081/keys> (includes interactive **Connect an MCP Agent** configurator with target file paths, Copy JSON, and Download JSON for Cursor, Claude Code, Claude Desktop, Gemini CLI, and Antigravity)
   - Grounded Dictionary AI Chat: <http://127.0.0.1:8081/chat> (unified Clinical + DICOM NLU grounding with scope selector, related-concept toggle, collapsible tabular FHIR citations, live remaining query counter, and local-time quota reset banner)
-  - Ontology & Dictionary Explorer: <http://127.0.0.1:8081/explore> (entity drill-down inspector with FHIR coding macros, categorized relationship tables, Graph-UI-ready neighborhood JSON, and unmetered code/neighborhood drill-downs)
+  - Ontology & Dictionary Explorer: <http://127.0.0.1:8081/explore> (entity drill-down inspector with FHIR coding macros, categorized relationship tables, unmetered code/neighborhood drill-downs, and an interactive **Explore Graph** canvas powered by Cytoscape.js + Mithril.js at `/explore?id=...&mode=graph` with Neo4j-style right-hand Inspector, configurable expansion width defaulting to 1 neighbor at a time, selective neighbor add, and optional collapse-chain-on-reclick mode)
   - Terms of Use: <http://127.0.0.1:8081/terms-of-use> (public legal notice emphasizing non-clinical open-source technical demonstration, no resale/API proxying, and terminology attribution)
   - Privacy Policy: <http://127.0.0.1:8081/privacy-policy> (public privacy policy with explicit do-not-submit-PHI notice and compliance contact)
 - **REST API & MCP Endpoints**:
@@ -285,6 +285,7 @@ Example MCP client configuration (Streamable HTTP or local `stdio`):
   - Health endpoint: <http://127.0.0.1:8081/api/v1/health>
   - Auth & API Keys: `/api/v1/auth/register`, `/api/v1/auth/verify-email`, `/api/v1/auth/login`, `/api/v1/auth/me`, `/api/v1/auth/keys`
   - AI Chat: `POST /api/v1/chat` (supports `scope` = `auto` | `clinical` | `dicom`, `include_related`, NLU routing metadata, warnings, drill-down citations, `quota` metadata, and `X-RateLimit-*` / `429 Retry-After` headers; authenticated via session cookie, JWT Bearer token, or `X-API-Key`)
+  - Ontology Explorer Neighborhood: `GET /api/v1/explore/neighborhood` (unmetered 1-hop/2-hop `EntityNeighborhood` JSON by `id` or `code`/`vocab`/`entity_type` for interactive graph traversal; authenticated via session cookie, JWT Bearer token, or `X-API-Key`)
   - DICOM Dictionary *(shared `models.dictionary` contracts, optional auth via `X-API-Key` / Bearer JWT / cookie)*:
     - `GET /api/v1/dicom/health` (`DictionaryServiceStatus` — verifies Neo4j node count `> 0` across all 7 DICOM node labels and resolves `dictionary_version` via `:System.dicom_dictionary_version` → `GOSMART_DS_DICOM_DICTIONARY_VERSION` → deterministic healthy graph fingerprint)
     - `GET /api/v1/dicom/ciods/{sop_class_uid}` (`CiodSpecification` — resolves a SOP Class UID or case-insensitive `DicomCIOD` name/regex to its Composite IOD, Modules, and Functional Group Macros via Neo4j, including machine-readable `structured_condition` ASTs for tag-anchored `C` rules)

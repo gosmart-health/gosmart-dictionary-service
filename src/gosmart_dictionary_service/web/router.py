@@ -1248,16 +1248,19 @@ async def explore_page(
     code: Optional[str] = Query(default=None),
     q: Optional[str] = Query(default=None),
     scope: Optional[str] = Query(default="auto"),
+    mode: Optional[str] = Query(default="table"),
     current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ) -> Response:
-    """Render the Entity Drill-Down & Ontology Explorer page (Graph-UI ready)."""
+    """Render the Entity Drill-Down & Ontology Explorer page (Table & Interactive Graph modes)."""
     if not current_user:
         next_target = "/explore"
         if request.url.query:
             next_target = f"/explore?{request.url.query}"
         return _redirect_to_login(next_target)
 
+    settings = get_settings()
     resolved_scope = _normalize_scope(scope)
+    explore_mode = "graph" if (mode or "").strip().lower() == "graph" else "table"
     has_lookup = bool((id and id.strip()) or (code and code.strip()))
     has_search = bool(q and q.strip())
 
@@ -1266,6 +1269,8 @@ async def explore_page(
     relation_groups: List[Dict[str, Any]] = []
     fhir_coding_json: Optional[str] = None
     graph_payload_json: Optional[str] = None
+    table_mode_url: Optional[str] = None
+    graph_mode_url: Optional[str] = None
     ask_chat_url: Optional[str] = None
     search_hits: List[Dict[str, Any]] = []
     search_nlu: Optional[Dict[str, Any]] = None
@@ -1297,9 +1302,13 @@ async def explore_page(
             seed_citation = cit.model_dump()
             relation_groups = _group_neighborhood_tables(neighborhood)
             fhir_coding_json = json.dumps(neighborhood.seed.coding.model_dump(exclude_none=True), indent=2)
+            table_mode_url = neighborhood.drilldown_url
+            sep = "&" if "?" in neighborhood.drilldown_url else "?"
+            graph_mode_url = f"{neighborhood.drilldown_url}{sep}mode=graph"
             graph_payload_json = json.dumps(
                 {
                     "seed_id": neighborhood.seed.id,
+                    "neighborhood_api_url": f"{settings.API_V1_PREFIX}/explore/neighborhood",
                     "nodes": [n.model_dump() for n in neighborhood.nodes],
                     "edges": [e.model_dump() for e in neighborhood.edges],
                 }
@@ -1320,7 +1329,13 @@ async def explore_page(
                 include_related=False,
                 limit=20,
             )
-            search_hits = [search_hit_to_citation(h).model_dump() for h in resp.hits]
+            search_hits = []
+            for hit in resp.hits:
+                hit_dict = search_hit_to_citation(hit).model_dump()
+                dd_url = str(hit_dict.get("drilldown_url") or "/explore")
+                sep = "&" if "?" in dd_url else "?"
+                hit_dict["graph_url"] = f"{dd_url}{sep}mode=graph"
+                search_hits.append(hit_dict)
             search_nlu = {
                 "intent": resp.nlu.intent.value,
                 "rewritten_query": resp.nlu.rewritten_query,
@@ -1341,6 +1356,7 @@ async def explore_page(
         "explore.html",
         {
             "active_page": "explore",
+            "explore_mode": explore_mode,
             "query_text": (q or "").strip(),
             "selected_scope": resolved_scope,
             "neighborhood": neighborhood,
@@ -1349,6 +1365,8 @@ async def explore_page(
             "relation_groups": relation_groups,
             "fhir_coding_json": fhir_coding_json,
             "graph_payload_json": graph_payload_json,
+            "table_mode_url": table_mode_url,
+            "graph_mode_url": graph_mode_url,
             "graph_node_count": len(neighborhood.nodes) if neighborhood else 0,
             "graph_edge_count": len(neighborhood.edges) if neighborhood else 0,
             "ask_chat_url": ask_chat_url,
