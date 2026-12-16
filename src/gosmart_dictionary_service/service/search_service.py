@@ -64,8 +64,10 @@ _DICOM_STRUCTURAL_LABELS: frozenset[str] = frozenset(
     }
 )
 
-# Lucene reserved special characters requiring escaping
+# Lucene reserved special characters and uppercase boolean operators requiring escaping/neutralization
 _LUCENE_SPECIAL_RE = re.compile(r'([+\-!(){}\[\]^"~*?:\\/]|&&|\|\|)')
+_LUCENE_BOOLEAN_OPS: frozenset[str] = frozenset({"AND", "OR", "NOT"})
+_ALPHA_NUM_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 # Maximum hub degree for 2-hop shared-attribute traversal (skips generic hubs like 'Point in time')
 _MAX_SHARED_AXIS_DEGREE = 5000
@@ -713,7 +715,9 @@ def _compute_fulltext_index_limit(
 
 
 def escape_lucene_term(term: str) -> str:
-    """Escape Lucene reserved characters in a single token."""
+    """Escape Lucene reserved characters and neutralize standalone boolean operators."""
+    if term in _LUCENE_BOOLEAN_OPS:
+        return term.lower()
     return _LUCENE_SPECIAL_RE.sub(r"\\\1", term)
 
 
@@ -724,6 +728,51 @@ def build_lucene_query(text: str) -> str:
         return ""
     escaped = [escape_lucene_term(t) for t in tokens]
     return " ".join(escaped)
+
+
+def build_dicom_structure_lucene_query(text: str) -> str:
+    """Build a case-insensitive Lucene query for ``dicom_structure_fulltext_idx`` boosting ``name`` matches."""
+    tokens = [t for t in re.split(r"\s+", text.strip()) if t]
+    if not tokens:
+        return ""
+    escaped = [escape_lucene_term(t) for t in tokens]
+    joined = " ".join(escaped)
+    if len(escaped) == 1:
+        return f"name:({joined})^4 {joined}"
+    return f'name:("{joined}")^6 name:({joined})^3 ({joined})'
+
+
+def _compute_dicom_name_match_bonus(query_text: str, row: Dict[str, Any]) -> float:
+    """Compute a case-insensitive name/keyword relevance bonus favoring ``name`` token matches over prose."""
+    norm_query_compact = "".join(query_text.strip().lower().split())
+    if not norm_query_compact:
+        return 0.0
+
+    for exact_field in (row.get("keyword"), row.get("name"), row.get("tag_hex"), row.get("code")):
+        if exact_field and "".join(str(exact_field).strip().lower().split()) == norm_query_compact:
+            return 0.20
+
+    query_tokens = _ALPHA_NUM_TOKEN_RE.findall(query_text.lower())
+    if not query_tokens:
+        return 0.0
+    unique_query_tokens = list(dict.fromkeys(query_tokens))
+
+    name_text = str(row.get("name") or "").strip().lower()
+    name_tokens = _ALPHA_NUM_TOKEN_RE.findall(name_text)
+    if not name_tokens:
+        return 0.0
+
+    name_token_set = set(name_tokens)
+    word_hits = sum(1 for tok in unique_query_tokens if tok in name_token_set)
+    if word_hits == len(unique_query_tokens):
+        prefix_bonus = 0.03 if name_tokens[: len(query_tokens)] == query_tokens else 0.0
+        conciseness_bonus = 0.02 * (len(unique_query_tokens) / max(len(name_tokens), 1))
+        return round(0.14 + prefix_bonus + conciseness_bonus, 4)
+
+    if word_hits > 0:
+        return round(0.07 * (word_hits / len(unique_query_tokens)), 4)
+
+    return 0.0
 
 
 def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
@@ -1168,7 +1217,7 @@ class SearchService:
         # When codes were extracted, search BOTH Clinical Concepts and DICOM entities by default
         # so queries like "LOINC 87279-6" discover related terminology & DICOM attributes together.
         if explicit_entity_types is not None:
-            expansion_entity_types = explicit_entity_types
+            expansion_entity_types = target_entity_types
         elif nlu.extracted_codes:
             expansion_entity_types = sorted(DEFAULT_UNIFIED_ENTITY_TYPES, key=lambda et: et.value)
         else:
@@ -1827,6 +1876,18 @@ class SearchService:
         nlu: NLUParseResult,
     ) -> List[SearchEntityType]:
         if explicit is not None:
+            if nlu.inferred_entity_types:
+                explicit_set = set(explicit)
+                narrowed = [et for et in nlu.inferred_entity_types if et in explicit_set]
+                if (
+                    narrowed
+                    and len(narrowed) < len(explicit_set)
+                    and (
+                        DICOM_ENTITY_TYPES.issubset(explicit_set)
+                        or (SearchEntityType.CONCEPT in explicit_set and len(explicit_set) > 2)
+                    )
+                ):
+                    return narrowed
             return explicit
         if nlu.inferred_entity_types:
             return list(nlu.inferred_entity_types)
@@ -3086,6 +3147,7 @@ class SearchService:
         struct_coro = None
         struct_labels = [lbl for lbl in labels if lbl in _DICOM_STRUCTURAL_LABELS]
         if struct_labels:
+            struct_lucene_query = build_dicom_structure_lucene_query(query_text) or lucene_query
             struct_index_limit = _compute_fulltext_index_limit(
                 fetch_limit,
                 has_filters=len(struct_labels) < len(_DICOM_STRUCTURAL_LABELS),
@@ -3094,7 +3156,7 @@ class SearchService:
             struct_coro = self._execute_read(
                 _DICOM_STRUCTURE_FULLTEXT_CYPHER,
                 {
-                    "lucene_query": lucene_query,
+                    "lucene_query": struct_lucene_query,
                     "index_limit": struct_index_limit,
                     "labels": struct_labels,
                     "limit": fetch_limit,
@@ -3139,8 +3201,30 @@ class SearchService:
         vectors_allowed: bool,
         limit: int,
     ) -> List[SearchHit]:
-        max_lex = max(lex_scores.values(), default=1.0) or 1.0
-        norm_query_compact = "".join(query_text.strip().lower().split())
+        elem_max_lex = (
+            max(
+                (
+                    lex_scores.get(nid, 0.0)
+                    for nid, row in candidates.items()
+                    if str(row.get("entity_type") or SearchEntityType.DICOM_ELEMENT.value)
+                    == SearchEntityType.DICOM_ELEMENT.value
+                ),
+                default=1.0,
+            )
+            or 1.0
+        )
+        struct_max_lex = (
+            max(
+                (
+                    lex_scores.get(nid, 0.0)
+                    for nid, row in candidates.items()
+                    if str(row.get("entity_type") or SearchEntityType.DICOM_ELEMENT.value)
+                    != SearchEntityType.DICOM_ELEMENT.value
+                ),
+                default=1.0,
+            )
+            or 1.0
+        )
         hits: List[SearchHit] = []
         for nid, row in candidates.items():
             raw_lex = lex_scores.get(nid, 0.0)
@@ -3152,21 +3236,21 @@ class SearchService:
                 and nid in candidate_vec_cache
             ):
                 v_score = cosine_similarity(query_vec, candidate_vec_cache[nid])
+            is_elem = (
+                str(row.get("entity_type") or SearchEntityType.DICOM_ELEMENT.value)
+                == SearchEntityType.DICOM_ELEMENT.value
+            )
+            max_lex = elem_max_lex if is_elem else struct_max_lex
             norm_lex = (raw_lex / max_lex) if max_lex > 0 else 0.0
 
-            kw_bonus = 0.0
-            if norm_query_compact:
-                for exact_field in (row.get("keyword"), row.get("name"), row.get("tag_hex"), row.get("code")):
-                    if exact_field and "".join(str(exact_field).strip().lower().split()) == norm_query_compact:
-                        kw_bonus = 0.05
-                        break
+            name_bonus = _compute_dicom_name_match_bonus(query_text, row)
 
             row_sources = set(sources[nid])
             if v_score is not None:
                 row_sources.add(MatchSource.HYBRID)
-                score = min(0.99, 0.65 * max(0.0, v_score) + 0.35 * norm_lex + kw_bonus)
+                score = min(0.99, 0.65 * max(0.0, v_score) + 0.35 * norm_lex + name_bonus)
             else:
-                score = min(0.99, 0.72 * norm_lex + kw_bonus)
+                score = min(0.99, 0.72 * norm_lex + name_bonus)
 
             hits.append(
                 _build_dicom_hit(
@@ -3178,7 +3262,7 @@ class SearchService:
                 )
             )
 
-        hits.sort(key=lambda h: (-h.score, h.coding.display.lower()))
+        hits.sort(key=lambda h: (-h.score, -(h.lexical_score or 0.0), h.coding.display.lower()))
         return hits[:limit]
 
     async def _search_dicom(
@@ -3222,26 +3306,48 @@ class SearchService:
             for nid in vec_scores:
                 sources[nid].add(MatchSource.HYBRID)
 
-        max_lex = max(lex_scores.values(), default=1.0) or 1.0
-        norm_query_compact = "".join(query_text.strip().lower().split())
+        elem_max_lex = (
+            max(
+                (
+                    lex_scores.get(nid, 0.0)
+                    for nid, row in candidates.items()
+                    if str(row.get("entity_type") or SearchEntityType.DICOM_ELEMENT.value)
+                    == SearchEntityType.DICOM_ELEMENT.value
+                ),
+                default=1.0,
+            )
+            or 1.0
+        )
+        struct_max_lex = (
+            max(
+                (
+                    lex_scores.get(nid, 0.0)
+                    for nid, row in candidates.items()
+                    if str(row.get("entity_type") or SearchEntityType.DICOM_ELEMENT.value)
+                    != SearchEntityType.DICOM_ELEMENT.value
+                ),
+                default=1.0,
+            )
+            or 1.0
+        )
         hits: List[SearchHit] = []
         for nid, row in candidates.items():
             raw_lex = lex_scores.get(nid, 0.0)
             v_score = vec_scores.get(nid)
+            is_elem = (
+                str(row.get("entity_type") or SearchEntityType.DICOM_ELEMENT.value)
+                == SearchEntityType.DICOM_ELEMENT.value
+            )
+            max_lex = elem_max_lex if is_elem else struct_max_lex
             norm_lex = (raw_lex / max_lex) if max_lex > 0 else 0.0
 
-            kw_bonus = 0.0
-            if norm_query_compact:
-                for exact_field in (row.get("keyword"), row.get("name"), row.get("tag_hex"), row.get("code")):
-                    if exact_field and "".join(str(exact_field).strip().lower().split()) == norm_query_compact:
-                        kw_bonus = 0.05
-                        break
+            name_bonus = _compute_dicom_name_match_bonus(query_text, row)
 
             # Scale score to [0, 1] comparable with Clinical hits
             if v_score is not None:
-                score = min(0.99, 0.65 * max(0.0, v_score) + 0.35 * norm_lex + kw_bonus)
+                score = min(0.99, 0.65 * max(0.0, v_score) + 0.35 * norm_lex + name_bonus)
             else:
-                score = min(0.99, 0.72 * norm_lex + kw_bonus)
+                score = min(0.99, 0.72 * norm_lex + name_bonus)
 
             hits.append(
                 _build_dicom_hit(
@@ -3253,7 +3359,7 @@ class SearchService:
                 )
             )
 
-        hits.sort(key=lambda h: (-h.score, h.coding.display.lower()))
+        hits.sort(key=lambda h: (-h.score, -(h.lexical_score or 0.0), h.coding.display.lower()))
         return hits[:limit]
 
     async def _rerank_related_with_embeddings(
@@ -3422,6 +3528,7 @@ search_service = SearchService()
 
 __all__ = [
     "SearchService",
+    "build_dicom_structure_lucene_query",
     "build_lucene_query",
     "cosine_similarity",
     "escape_lucene_term",

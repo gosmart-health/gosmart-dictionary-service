@@ -31,6 +31,7 @@ gosmart-ds = "gosmart_dictionary_service.__main__:main"
 
 [project.entry-points."gosmart_clinical_nlu.intents"]
 find_coding_schema = "gosmart_dictionary_service.nlu.find_coding_schema:FIND_CODING_SCHEMA_SPEC"
+find_dicom_node = "gosmart_dictionary_service.nlu.find_dicom_node:FIND_DICOM_NODE_SPEC"
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]

@@ -50,6 +50,10 @@ from gosmart_dictionary_service.nlu.find_coding_schema import (
     normalize_dicom_tag,
     normalize_dicom_uid,
 )
+from gosmart_dictionary_service.nlu.find_dicom_node import (
+    FIND_DICOM_NODE_SPEC,
+    normalize_dicom_node_type,
+)
 from gosmart_dictionary_service.nlu.phrase_synthesis import (
     SYNTHESIS_SYSTEM_PROMPT,
     build_llm_generation_config,
@@ -107,6 +111,10 @@ _BARE_SNOMED_RE = re.compile(r"^\s*(?P<code>\d{6,18})\s*$")
 # DICOM tag "(0018,0050)", "0018,0050", "00180050" and DICOM UID "1.2.840.10008.*"
 _DICOM_TAG_PAREN_RE = re.compile(r"\(?\b(?P<g>[0-9A-Fa-f]{4}),\s*(?P<e>[0-9A-Fa-f]{4})\b\)?")
 _BARE_DICOM_HEX_RE = re.compile(r"^\s*(?P<hex>[0-9A-Fa-f]{8})\s*$")
+_DICOM_HEX_OR_WILDCARD_TAG_RE = re.compile(
+    r"^(?:[0-9A-Fa-f]{4}[0-9A-Fa-fX]{4}|[0-9A-Fa-f]{4},[0-9A-Fa-f]{4})$",
+    re.IGNORECASE,
+)
 _DICOM_UID_RE = re.compile(r"\b(?P<uid>1\.2\.840\.10008(?:\.\d+)+)\b")
 
 # Intent cues
@@ -129,10 +137,56 @@ _SUBTYPES_CUE_RE = re.compile(
 )
 
 # Entity/vocabulary hint tokens in free-text queries
-_DICOM_HINT_RE = re.compile(
-    r"\b(?:dicom|ciod|sop\s*class|vr|vm|tag|de-?identification|confidentiality|ps3\.\d+)\b",
+_DICOM_NODE_TYPE_PATTERNS: Tuple[Tuple[re.Pattern[str], SearchEntityType], ...] = (
+    (
+        re.compile(
+            r"\b(?:dicom\s+)?(?:composite\s+iods?|information\s+object\s+definitions?|ciods?|iods?)\b",
+            re.IGNORECASE,
+        ),
+        SearchEntityType.DICOM_CIOD,
+    ),
+    (
+        re.compile(r"\b(?:dicom\s+)?(?:iod\s+)?modules?\b", re.IGNORECASE),
+        SearchEntityType.DICOM_MODULE,
+    ),
+    (
+        re.compile(r"\b(?:dicom\s+)?(?:functional\s+group\s+|attribute\s+)?macros?\b", re.IGNORECASE),
+        SearchEntityType.DICOM_MACRO,
+    ),
+    (
+        re.compile(
+            r"\b(?:dicom\s+)?(?:storage\s+)?sop\s+class(?:es)?(?:\s+uids?)?\b|\bstorage\s+sop\b",
+            re.IGNORECASE,
+        ),
+        SearchEntityType.DICOM_SOP_CLASS,
+    ),
+    (
+        re.compile(
+            r"\b(?:dicom\s+)?(?:confidentiality|de-?identification|anonymization)\s+profiles?\b"
+            r"|\bps3\.15(?:\s+confidentiality)?(?:\s+profiles?)?\b",
+            re.IGNORECASE,
+        ),
+        SearchEntityType.DICOM_CONFIDENTIALITY_PROFILE,
+    ),
+    (
+        re.compile(
+            r"\bdicom\s+(?:data\s+)?(?:tags?|elements?|attributes?)\b|\bdata\s+elements?\b",
+            re.IGNORECASE,
+        ),
+        SearchEntityType.DICOM_ELEMENT,
+    ),
+)
+_DICOM_DEIDENT_CUE_RE = re.compile(
+    r"\b(?:de-?identif(?:y|ication|ied|ying)|anonymiz(?:e|ation|ed|ing)|confidentiality)\b",
     re.IGNORECASE,
 )
+_DICOM_ELEMENT_HINT_RE = re.compile(r"\b(?:vr|vm|tags?)\b", re.IGNORECASE)
+_DICOM_HINT_RE = re.compile(
+    r"\b(?:dicom|ciods?|iods?|modules?|macros?|sop\s*class(?:es)?|vr|vm|tags?|de-?identif(?:y|ication)|confidentiality|ps3\.\d+)\b",
+    re.IGNORECASE,
+)
+_STANDALONE_DICOM_WORD_RE = re.compile(r"\bdicom\b", re.IGNORECASE)
+_EMPTY_PAREN_RE = re.compile(r"\(\s*(?:(?:and|or)\s*)*\)", re.IGNORECASE)
 _VOCAB_MENTION_RE = re.compile(
     r"\b(SNOMED(?:[- ]?CT)?|LOINC|ICD[- ]?10(?:[- ]?(?:CM|PCS))?|ICD[- ]?11|UCUM|"
     r"RXNORM|CPT[- ]?4?|HCPCS|NDC|ATC|MESH|RADLEX)\b",
@@ -201,6 +255,29 @@ _NON_CODE_WORDS: Set[str] = {
     "units",
     "standard",
     "dictionary",
+    "ciod",
+    "ciods",
+    "iod",
+    "iods",
+    "module",
+    "modules",
+    "macro",
+    "macros",
+    "sop",
+    "class",
+    "classes",
+    "profile",
+    "profiles",
+    "confidentiality",
+    "vr",
+    "vm",
+    "modality",
+    "modalities",
+    "context",
+    "group",
+    "groups",
+    "cid",
+    "cids",
 }
 
 _TRAILING_ORPHAN_WORDS_RE = re.compile(
@@ -295,6 +372,126 @@ def _run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
 def _spans_overlap(span: Tuple[int, int], existing: Sequence[Tuple[int, int]]) -> bool:
     start, end = span
     return any(start < ex_end and end > ex_start for ex_start, ex_end in existing)
+
+
+def _is_plausible_explicit_code(vocab: str, raw_code: str) -> bool:
+    """Validate whether ``raw_code`` following ``vocab`` is a genuine code/tag/UID rather than prose."""
+    cleaned = raw_code.strip()
+    if not cleaned or cleaned.lower() in _NON_CODE_WORDS:
+        return False
+
+    upper_vocab = vocab.strip().upper()
+    if upper_vocab == "DICOM":
+        if _DICOM_UID_RE.fullmatch(cleaned):
+            return True
+        if _DICOM_TAG_PAREN_RE.fullmatch(cleaned):
+            return True
+        if _DICOM_HEX_OR_WILDCARD_TAG_RE.fullmatch(cleaned) and any(ch.isdigit() for ch in cleaned):
+            return True
+        return False
+
+    if upper_vocab == "UCUM":
+        return True
+
+    # Clinical vocabularies (SNOMED, LOINC, ICD10/11, CPT4, HCPCS, RxNorm, DCM, etc.) carry digits in codes
+    return any(ch.isdigit() for ch in cleaned)
+
+
+def _extract_dicom_node_types_regex(
+    cleaned: str,
+    occupied_spans: Sequence[Tuple[int, int]] = (),
+) -> Tuple[List[SearchEntityType], List[Tuple[int, int]]]:
+    """Deterministically detect DICOM node-type specifiers and their character spans (case-insensitive)."""
+    node_types: List[SearchEntityType] = []
+    node_spans: List[Tuple[int, int]] = []
+    used_spans = list(occupied_spans)
+
+    for pattern, entity_type in _DICOM_NODE_TYPE_PATTERNS:
+        for match in pattern.finditer(cleaned):
+            if _spans_overlap(match.span(), used_spans):
+                continue
+            used_spans.append(match.span())
+            node_spans.append(match.span())
+            if entity_type not in node_types:
+                node_types.append(entity_type)
+
+    return node_types, node_spans
+
+
+def _apply_dicom_entity_type_hints(
+    cleaned: str,
+    *,
+    inferred_entity_types: List[SearchEntityType],
+    dicom_node_types: Sequence[SearchEntityType],
+    mentioned_schemas: Sequence[str] = (),
+) -> None:
+    """Populate ``inferred_entity_types`` with specific DICOM node types or broad DICOM hints."""
+    for et in dicom_node_types:
+        if et not in inferred_entity_types:
+            inferred_entity_types.append(et)
+
+    if _DICOM_DEIDENT_CUE_RE.search(cleaned):
+        if SearchEntityType.DICOM_CONFIDENTIALITY_PROFILE not in inferred_entity_types:
+            inferred_entity_types.append(SearchEntityType.DICOM_CONFIDENTIALITY_PROFILE)
+        if not dicom_node_types and SearchEntityType.DICOM_ELEMENT not in inferred_entity_types:
+            inferred_entity_types.append(SearchEntityType.DICOM_ELEMENT)
+
+    if any(et in DICOM_ENTITY_TYPES for et in inferred_entity_types):
+        return
+
+    if _DICOM_ELEMENT_HINT_RE.search(cleaned):
+        inferred_entity_types.append(SearchEntityType.DICOM_ELEMENT)
+        return
+
+    if _DICOM_HINT_RE.search(cleaned) or "DICOM" in mentioned_schemas:
+        for et in sorted(DICOM_ENTITY_TYPES, key=lambda item: item.value):
+            if et not in inferred_entity_types:
+                inferred_entity_types.append(et)
+
+
+def _strip_dicom_node_type_spans(
+    cleaned: str,
+    spans: Sequence[Tuple[int, int]],
+    *,
+    strip_standalone_dicom: bool = True,
+) -> str:
+    """Strip matched DICOM node-type specifier spans to isolate the target node name/subject."""
+    if not spans:
+        return ""
+    stripped = cleaned
+    for start, end in sorted(spans, key=lambda item: item[0], reverse=True):
+        stripped = f"{stripped[:start]} {stripped[end:]}"
+
+    if strip_standalone_dicom:
+        stripped = _STANDALONE_DICOM_WORD_RE.sub(" ", stripped)
+
+    stripped = _EMPTY_PAREN_RE.sub(" ", stripped)
+    stripped = " ".join(stripped.split())
+    stripped = _FILLER_PREFIX_RE.sub("", stripped)
+    stripped = _DUPLICATE_CONJUNCTION_RE.sub(r"\1", stripped)
+    stripped = re.sub(r"^[\s?,:;.\-!]+|[\s?,:;.\-!]+$", "", stripped)
+    stripped = _TRAILING_ORPHAN_WORDS_RE.sub("", stripped)
+    stripped = _LEADING_ORPHAN_WORDS_RE.sub("", stripped)
+    stripped = re.sub(r"^[\s?,:;.\-!]+|[\s?,:;.\-!]+$", "", stripped)
+    stripped = " ".join(stripped.split())
+
+    if stripped.lower() in {
+        "the",
+        "a",
+        "an",
+        "code",
+        "codes",
+        "tag",
+        "tags",
+        "concept",
+        "concepts",
+        "term",
+        "terms",
+        "dicom",
+        "all",
+    }:
+        return ""
+    return stripped
 
 
 def _infer_vocab_from_bare_code(raw_code: str) -> Optional[Tuple[str, str]]:
@@ -440,7 +637,7 @@ class StubNLUService:
                 continue
             vocab = _normalize_vocab(match.group("vocab"))
             code = match.group("code").strip()
-            if code.lower() in _NON_CODE_WORDS:
+            if not _is_plausible_explicit_code(vocab, code):
                 continue
             if vocab == "DICOM":
                 vocab = "DICOM_UID" if code.startswith("1.2.840.10008.") else "DICOM_TAG"
@@ -529,9 +726,12 @@ class StubNLUService:
         if inferred_vocabs and SearchEntityType.CONCEPT not in inferred_entity_types:
             inferred_entity_types.append(SearchEntityType.CONCEPT)
 
-        if _DICOM_HINT_RE.search(cleaned):
-            if not any(et in DICOM_ENTITY_TYPES for et in inferred_entity_types):
-                inferred_entity_types.append(SearchEntityType.DICOM_ELEMENT)
+        dicom_node_types, dicom_node_spans = _extract_dicom_node_types_regex(cleaned, matched_spans)
+        _apply_dicom_entity_type_hints(
+            cleaned,
+            inferred_entity_types=inferred_entity_types,
+            dicom_node_types=dicom_node_types,
+        )
 
         # 6) Intent classification
         has_related_cue = bool(_RELATED_CUE_RE.search(cleaned))
@@ -558,9 +758,15 @@ class StubNLUService:
             intent = NLUIntent.SEARCH
 
         normalized_query = _FILLER_PREFIX_RE.sub("", cleaned).strip() or cleaned
+        rewritten_query: Optional[str] = None
+        if not extracted and dicom_node_spans:
+            subject = _strip_dicom_node_type_spans(cleaned, dicom_node_spans)
+            if subject and subject.lower() != normalized_query.lower():
+                rewritten_query = subject
         return NLUParseResult(
             raw_query=raw,
             normalized_query=normalized_query,
+            rewritten_query=rewritten_query,
             intent=intent,
             extracted_codes=extracted,
             inferred_entity_types=inferred_entity_types,
@@ -690,7 +896,13 @@ class ClinicalNLUService:
         warnings: List[str] = []
 
         # 1) Run trained spaCy NLU bundle + supplementary pattern extraction
-        extracted, mentioned_schemas, nlu_confidence = self._extract_entities_and_schemas(cleaned, warnings)
+        (
+            extracted,
+            mentioned_schemas,
+            dicom_node_types,
+            dicom_node_spans,
+            nlu_confidence,
+        ) = self._extract_entities_and_schemas(cleaned, warnings)
         matched_spans: List[Tuple[int, int]] = []
         for ent in extracted:
             if ent.start_char is not None and ent.end_char is not None:
@@ -723,9 +935,12 @@ class ClinicalNLUService:
                 if schema not in {"DICOM", "DCM"} and schema not in target_vocabs and schema not in inferred_vocabs:
                     inferred_vocabs.append(schema)
 
-        if _DICOM_HINT_RE.search(cleaned) or "DICOM" in mentioned_schemas:
-            if not any(et in DICOM_ENTITY_TYPES for et in inferred_entity_types):
-                inferred_entity_types.append(SearchEntityType.DICOM_ELEMENT)
+        _apply_dicom_entity_type_hints(
+            cleaned,
+            inferred_entity_types=inferred_entity_types,
+            dicom_node_types=dicom_node_types,
+            mentioned_schemas=mentioned_schemas,
+        )
 
         has_related_cue = bool(_RELATED_CUE_RE.search(cleaned))
         has_crosswalk_cue = bool(_CROSSWALK_CUE_RE.search(cleaned))
@@ -809,6 +1024,12 @@ class ClinicalNLUService:
         normalized_query = _FILLER_PREFIX_RE.sub("", cleaned).strip() or cleaned
         if extracted:
             rewritten_query: Optional[str] = self._rewrite_query_with_resolutions(cleaned, extracted)
+        elif dicom_node_spans:
+            subject = _strip_dicom_node_type_spans(cleaned, dicom_node_spans)
+            rewritten_query = subject or normalized_query
+            if dicom_node_types:
+                type_names = ", ".join(et.value for et in dicom_node_types)
+                context_notes.append(f"Target DICOM dictionary node types: {type_names}")
         else:
             rewritten_query = normalized_query
 
@@ -916,6 +1137,7 @@ class ClinicalNLUService:
                 return cached
             try:
                 register_intent_spec(FIND_CODING_SCHEMA_SPEC)
+                register_intent_spec(FIND_DICOM_NODE_SPEC)
                 loaded = load_intent_models(bundle_path)
                 self._model_cache[bundle_path] = loaded
                 return loaded
@@ -927,14 +1149,17 @@ class ClinicalNLUService:
         self,
         cleaned: str,
         warnings: List[str],
-    ) -> Tuple[List[ExtractedCodeEntity], List[str], Optional[float]]:
+    ) -> Tuple[List[ExtractedCodeEntity], List[str], List[SearchEntityType], List[Tuple[int, int]], Optional[float]]:
         extracted: List[ExtractedCodeEntity] = []
         occupied_spans: List[Tuple[int, int]] = []
         mentioned_schemas: List[str] = []
+        dicom_node_types: List[SearchEntityType] = []
+        dicom_node_spans: List[Tuple[int, int]] = []
         nlu_confidence: Optional[float] = None
 
         models = self._get_loaded_models()
         loaded_model = models.get("find_coding_schema") if models else None
+        dicom_node_model = models.get("find_dicom_node") if models else None
         if loaded_model is not None:
             doc = loaded_model.nlp(cleaned)
             cat_score = doc.cats.get(FIND_CODING_SCHEMA_SPEC.label)
@@ -1094,9 +1319,9 @@ class ClinicalNLUService:
             if _spans_overlap(match.span(), occupied_spans):
                 continue
             raw_code = match.group("code").strip()
-            if raw_code.lower() in _NON_CODE_WORDS:
-                continue
             vocab = normalize_coding_schema(match.group("vocab"))
+            if not _is_plausible_explicit_code(vocab, raw_code):
+                continue
             if vocab == "DICOM":
                 vocab = "DICOM_UID" if raw_code.startswith("1.2.840.10008.") else "DICOM_TAG"
                 code_val = normalize_dicom_uid(raw_code) if vocab == "DICOM_UID" else normalize_dicom_tag(raw_code)
@@ -1133,6 +1358,40 @@ class ClinicalNLUService:
                 )
                 occupied_spans.append((0, len(cleaned)))
 
+        # Extract DICOM dictionary node-type specifiers via trained `find_dicom_node` pipeline + regex fallback
+        if dicom_node_model is not None:
+            dn_doc = dicom_node_model.nlp(cleaned)
+            dn_score = dn_doc.cats.get(FIND_DICOM_NODE_SPEC.label)
+            for ent in dn_doc.ents:
+                if ent.label_ != "DICOM_NODE_TYPE":
+                    continue
+                ent_span = (ent.start_char, ent.end_char)
+                if _spans_overlap(ent_span, occupied_spans):
+                    continue
+                norm_label = normalize_dicom_node_type(ent.text)
+                if norm_label is None:
+                    continue
+                try:
+                    et = SearchEntityType(norm_label)
+                except ValueError:
+                    continue
+                dicom_node_spans.append(ent_span)
+                if et not in dicom_node_types:
+                    dicom_node_types.append(et)
+            if dicom_node_types and dn_score is not None and not extracted:
+                dn_conf = float(dn_score)
+                if nlu_confidence is None or dn_conf > nlu_confidence:
+                    nlu_confidence = dn_conf
+
+        regex_node_types, regex_node_spans = _extract_dicom_node_types_regex(
+            cleaned,
+            (*occupied_spans, *dicom_node_spans),
+        )
+        for et in regex_node_types:
+            if et not in dicom_node_types:
+                dicom_node_types.append(et)
+        dicom_node_spans.extend(regex_node_spans)
+
         # Finalize standalone schema mentions that were not consumed by any code span
         for s_start, s_end, schema_name in unpaired_schema_spans:
             if not _spans_overlap((s_start, s_end), occupied_spans) and schema_name not in mentioned_schemas:
@@ -1146,7 +1405,7 @@ class ClinicalNLUService:
                 mentioned_schemas.append(schema_name)
 
         extracted.sort(key=lambda e: e.start_char if e.start_char is not None else 0)
-        return extracted, mentioned_schemas, nlu_confidence
+        return extracted, mentioned_schemas, dicom_node_types, dicom_node_spans, nlu_confidence
 
     # -------------------------------------------------------------------------
     # Dynamic Neo4j Schema Availability & Reverse Lookup

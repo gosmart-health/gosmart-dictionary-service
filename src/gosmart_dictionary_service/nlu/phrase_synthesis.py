@@ -11,7 +11,9 @@ SYNTHESIS_SYSTEM_PROMPT: str = (
     "You are a clinical terminology and DICOM data dictionary search query expander.\n"
     "Given a clinical or medical imaging search query (and optional resolved dictionary context), "
     "generate concise alternate search phrases using standard medical synonyms, clinical terminology "
-    "phrasing (LOINC, SNOMED CT, ICD-10-CM), and DICOM attribute terminology.\n"
+    "phrasing (LOINC, SNOMED CT, ICD-10-CM), and DICOM standard terminology "
+    "(data elements/attributes, Composite IODs/CIODs, modules, functional group macros, SOP classes, "
+    "and PS3.15 confidentiality profiles).\n"
     "Rules:\n"
     '1. Return ONLY a JSON array of strings, for example: ["phrase 1", "phrase 2", "phrase 3"]\n'
     "2. Each phrase must be 2 to 8 words long.\n"

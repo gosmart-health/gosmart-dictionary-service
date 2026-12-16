@@ -485,11 +485,14 @@ class DictionaryChatService:
         "1. Base your answer on the Grounded Dictionary Context retrieved from Neo4j whenever it is provided.\n"
         "2. For Clinical Concepts, cite the exact Vocabulary, Code, Display Name, Domain, and FHIR Coding Macro "
         "(`system|code|display`) when helpful.\n"
-        "3. For DICOM attributes, cite the exact tag `(gggg,eeee)`, Keyword, VR, and VM from context.\n"
-        "4. Never fabricate or guess standard clinical codes or DICOM tags if they are not known with certainty; "
+        "3. For DICOM attributes (`DicomElement`), cite the exact tag `(gggg,eeee)`, Keyword, VR, and VM.\n"
+        "4. For DICOM structural entities (`DicomCIOD`, `DicomModule`, `DicomMacro`, `DicomSOPClass`, "
+        "`DicomConfidentialityProfile`), cite the exact entity type, identifier (`ciod_id`, `module_id`, "
+        "`macro_id`, `sop_class_uid`, or tag), and official name from context.\n"
+        "5. Never fabricate or guess standard clinical codes or DICOM tags if they are not known with certainty; "
         "if Dictionary Warnings indicate an unloaded coding schema or unknown code, "
         "clearly communicate that to the user.\n"
-        "5. Keep narrative explanations clear, concise, and actionable—structured tabular citations are shown "
+        "6. Keep narrative explanations clear, concise, and actionable—structured tabular citations are shown "
         "directly below your reply in the UI."
     )
 

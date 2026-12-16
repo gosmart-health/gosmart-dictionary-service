@@ -29,6 +29,7 @@ from gosmart_dictionary_service.service.search_service import (
     SearchService,
     _build_dicom_candidate_embedding_text,
     _compute_fulltext_index_limit,
+    build_dicom_structure_lucene_query,
     build_lucene_query,
     cosine_similarity,
 )
@@ -115,7 +116,15 @@ def test_lucene_escaping_and_cosine_helpers() -> None:
     assert build_lucene_query("mg/dL") == r"mg\/dL"
     assert build_lucene_query("(0018,0050)") == r"\(0018,0050\)"
     assert build_lucene_query("acute pneumonia?") == r"acute pneumonia\?"
+    assert build_lucene_query("CT AND MR OR NOT contrast") == "CT and MR or not contrast"
     assert build_lucene_query("   ") == ""
+
+    assert build_dicom_structure_lucene_query("CT") == "name:(CT)^4 CT"
+    assert (
+        build_dicom_structure_lucene_query("Patient Study")
+        == 'name:("Patient Study")^6 name:(Patient Study)^3 (Patient Study)'
+    )
+    assert build_dicom_structure_lucene_query("   ") == ""
 
     assert cosine_similarity([1.0, 0.0], [1.0, 0.0]) == pytest.approx(1.0)
     assert cosine_similarity([1.0, 0.0], [0.0, 1.0]) == pytest.approx(0.0)
@@ -1039,3 +1048,174 @@ def test_find_related_concepts_and_attach_related_execute_concurrently() -> None
     assert all(len(h.related) == 1 for h in hits)
     # 3 hits * 3 directional queries * 0.05s = 0.45s serially; concurrent fan-out completes near ~0.05-0.08s
     assert elapsed < 0.20
+
+
+def test_search_find_ct_iod_and_patient_module_routes_and_prioritizes_name_matches() -> None:
+    ciod_rows = [
+        {
+            "id": "ciod-rt-struct",
+            "entity_type": "DicomCIOD",
+            "code": "rt-structure-set",
+            "ciod_id": "rt-structure-set",
+            "name": "RT Structure Set",
+            "description": "Radiotherapy Structure Set IOD referencing CT images and contours.",
+            "system_uri": "http://gosmart.health/terminology/dicom-ciod",
+            "lexical_score": 14.0,  # Higher raw BM25 from description alone
+        },
+        {
+            "id": "ciod-ct-image",
+            "entity_type": "DicomCIOD",
+            "code": "ct-image",
+            "ciod_id": "ct-image",
+            "name": "CT Image",
+            "description": "The Computed Tomography (CT) Image IOD specifies a CT image.",
+            "system_uri": "http://gosmart.health/terminology/dicom-ciod",
+            "lexical_score": 12.5,
+        },
+        {
+            "id": "ciod-enhanced-ct",
+            "entity_type": "DicomCIOD",
+            "code": "enhanced-ct-image",
+            "ciod_id": "enhanced-ct-image",
+            "name": "Enhanced CT Image",
+            "description": "The Enhanced Computed Tomography (CT) Image IOD.",
+            "system_uri": "http://gosmart.health/terminology/dicom-ciod",
+            "lexical_score": 11.8,
+        },
+    ]
+    module_rows = [
+        {
+            "id": "mod-general-study",
+            "entity_type": "DicomModule",
+            "code": "general-study",
+            "module_id": "general-study",
+            "name": "General Study",
+            "description": "This module specifies study attributes for a patient examination.",
+            "system_uri": "http://gosmart.health/terminology/dicom-module",
+            "lexical_score": 14.2,  # Higher raw BM25 from description alone
+        },
+        {
+            "id": "mod-patient",
+            "entity_type": "DicomModule",
+            "code": "patient",
+            "module_id": "patient",
+            "name": "Patient",
+            "description": "This module specifies attributes of the Patient.",
+            "system_uri": "http://gosmart.health/terminology/dicom-module",
+            "lexical_score": 12.0,
+        },
+        {
+            "id": "mod-patient-demographic",
+            "entity_type": "DicomModule",
+            "code": "patient-demographic",
+            "module_id": "patient-demographic",
+            "name": "Patient Demographic",
+            "description": "This module specifies patient demographic attributes.",
+            "system_uri": "http://gosmart.health/terminology/dicom-module",
+            "lexical_score": 11.5,
+        },
+        {
+            "id": "mod-patient-study",
+            "entity_type": "DicomModule",
+            "code": "patient-study",
+            "module_id": "patient-study",
+            "name": "Patient Study",
+            "description": "This module specifies attributes of the Patient at the time of the Study.",
+            "system_uri": "http://gosmart.health/terminology/dicom-module",
+            "lexical_score": 11.4,
+        },
+    ]
+
+    class _StructDispatchClient(_FakeNeo4jClient):
+        async def execute_query(
+            self,
+            query: str,
+            parameters: Optional[Dict[str, Any]] = None,
+            database: Optional[str] = None,
+        ) -> List[Dict[str, Any]]:
+            del database
+            params = dict(parameters or {})
+            self.calls.append((query, params))
+            if "collect(DISTINCT cs.vocabulary_id) AS code_systems" in query:
+                return [{"code_systems": ["LOINC", "SNOMED"], "has_dicom": True}]
+            if "dicom_structure_fulltext_idx" in query:
+                labels = set(params.get("labels") or [])
+                out: List[Dict[str, Any]] = []
+                if "DicomCIOD" in labels:
+                    out.extend(ciod_rows)
+                if "DicomModule" in labels:
+                    out.extend(module_rows)
+                return out
+            return []
+
+    fake_client = _StructDispatchClient({})
+    nlu = ClinicalNLUService(client=fake_client, synthesize_fn=lambda *_: [])  # type: ignore[arg-type]
+    svc = SearchService(client=fake_client, embedding_service=_FakeEmbeddingService(), nlu_service=nlu)  # type: ignore[arg-type]
+
+    # 1) "FIND CT IOD" in Auto scope (entity_types=None) AND DICOM scope (entity_types=["dicom"])
+    for scope_arg in (None, ["dicom"]):
+        fake_client.calls.clear()
+        resp = svc.search_sync(
+            "FIND CT IOD",
+            entity_types=scope_arg,
+            rerank_with_embeddings=False,
+            expand_with_llm=False,
+            limit=10,
+        )
+        assert resp.warnings == []
+        assert not any("concept_fulltext_idx" in q for q, _ in fake_client.calls)
+        assert not any("dicom_element_fulltext_idx" in q for q, _ in fake_client.calls)
+        struct_calls = [(q, p) for q, p in fake_client.calls if "dicom_structure_fulltext_idx" in q]
+        assert len(struct_calls) == 1
+        assert struct_calls[0][1]["labels"] == ["DicomCIOD"]
+        assert struct_calls[0][1]["lucene_query"] == "name:(CT)^4 CT"
+        assert [h.coding.display for h in resp.hits[:2]] == ["CT Image", "Enhanced CT Image"]
+        assert all(h.entity_type == SearchEntityType.DICOM_CIOD for h in resp.hits)
+
+    # 2) "FIND Patient Module" (case-insensitive) ranks Patient-named DicomModule nodes ahead of prose-only hits
+    for query_text in ("FIND Patient Module", "find patient module"):
+        fake_client.calls.clear()
+        resp_mod = svc.search_sync(
+            query_text,
+            entity_types=None,
+            rerank_with_embeddings=False,
+            expand_with_llm=False,
+            limit=10,
+        )
+        assert resp_mod.warnings == []
+        struct_calls = [(q, p) for q, p in fake_client.calls if "dicom_structure_fulltext_idx" in q]
+        assert len(struct_calls) == 1
+        assert struct_calls[0][1]["labels"] == ["DicomModule"]
+        top_names = [h.coding.display for h in resp_mod.hits[:3]]
+        assert top_names[0] == "Patient"
+        assert set(top_names) == {"Patient", "Patient Demographic", "Patient Study"}
+        assert resp_mod.hits[-1].coding.display == "General Study"
+        assert all(h.entity_type == SearchEntityType.DICOM_MODULE for h in resp_mod.hits)
+
+    # 3) "FIND CT IOD (or Modules)" searches both DicomCIOD and DicomModule with clean subject "CT"
+    fake_client.calls.clear()
+    resp_both = svc.search_sync(
+        "FIND CT IOD (or Modules)",
+        entity_types=None,
+        rerank_with_embeddings=False,
+        expand_with_llm=False,
+        limit=10,
+    )
+    struct_calls = [(q, p) for q, p in fake_client.calls if "dicom_structure_fulltext_idx" in q]
+    assert len(struct_calls) == 1
+    assert struct_calls[0][1]["labels"] == ["DicomCIOD", "DicomModule"]
+    assert struct_calls[0][1]["lucene_query"] == "name:(CT)^4 CT"
+    assert resp_both.total_hits > 0
+
+    # 4) Untyped Auto query (e.g. "image-plane") now includes DICOM structural index as well
+    fake_client.calls.clear()
+    svc.search_sync(
+        "image-plane",
+        entity_types=None,
+        rerank_with_embeddings=False,
+        expand_with_llm=False,
+        limit=10,
+    )
+    assert any("dicom_structure_fulltext_idx" in q for q, _ in fake_client.calls)
+    assert any("dicom_element_fulltext_idx" in q for q, _ in fake_client.calls)
+    assert any("concept_fulltext_idx" in q for q, _ in fake_client.calls)

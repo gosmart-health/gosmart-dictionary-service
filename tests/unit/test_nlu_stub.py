@@ -97,3 +97,30 @@ def test_parse_free_text_and_hints(nlu: StubNLUService) -> None:
     assert res_snomed.extracted_codes == []
     assert res_snomed.inferred_vocabularies == ["SNOMED"]
     assert SearchEntityType.CONCEPT in res_snomed.inferred_entity_types
+
+
+def test_parse_dicom_structural_node_queries_and_avoid_false_codes(nlu: StubNLUService) -> None:
+    res_ciod = nlu.parse("FIND CT IOD")
+    assert res_ciod.intent == NLUIntent.SEARCH
+    assert res_ciod.extracted_codes == []
+    assert res_ciod.inferred_entity_types == [SearchEntityType.DICOM_CIOD]
+    assert res_ciod.rewritten_query == "CT"
+
+    res_mod = nlu.parse("FIND Patient Module")
+    assert res_mod.extracted_codes == []
+    assert res_mod.inferred_entity_types == [SearchEntityType.DICOM_MODULE]
+    assert res_mod.rewritten_query == "Patient"
+
+    res_combo = nlu.parse("FIND CT IOD (or Modules)")
+    assert res_combo.extracted_codes == []
+    assert res_combo.inferred_entity_types == [SearchEntityType.DICOM_CIOD, SearchEntityType.DICOM_MODULE]
+    assert res_combo.rewritten_query == "CT"
+
+    res_dicom_word = nlu.parse("Find DICOM Patient Module")
+    assert res_dicom_word.extracted_codes == []
+    assert res_dicom_word.inferred_entity_types == [SearchEntityType.DICOM_MODULE]
+    assert res_dicom_word.rewritten_query == "Patient"
+
+    res_snomed_word = nlu.parse("Find SNOMED pneumonia")
+    assert res_snomed_word.extracted_codes == []
+    assert res_snomed_word.inferred_vocabularies == ["SNOMED"]
