@@ -1,0 +1,108 @@
+[
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "dicom", "OP": "?"},
+      {"LOWER": "composite"},
+      {"LOWER": {"IN": ["iod", "iods"]}}
+    ]
+  },
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "information"},
+      {"LOWER": "object"},
+      {"LOWER": {"IN": ["definition", "definitions"]}}
+    ]
+  },
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "dicom", "OP": "?"},
+      {"LOWER": {"IN": ["ciod", "ciods", "iod", "iods"]}}
+    ]
+  },
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "dicom", "OP": "?"},
+      {"LOWER": "iod", "OP": "?"},
+      {"LOWER": {"IN": ["module", "modules"]}}
+    ]
+  },
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "dicom", "OP": "?"},
+      {"LOWER": "functional"},
+      {"LOWER": "group"},
+      {"LOWER": {"IN": ["macro", "macros"]}}
+    ]
+  },
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "dicom", "OP": "?"},
+      {"LOWER": "attribute", "OP": "?"},
+      {"LOWER": {"IN": ["macro", "macros"]}}
+    ]
+  },
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "dicom", "OP": "?"},
+      {"LOWER": "storage", "OP": "?"},
+      {"LOWER": "sop"},
+      {"LOWER": {"IN": ["class", "classes"]}},
+      {"LOWER": {"IN": ["uid", "uids"]}, "OP": "?"}
+    ]
+  },
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "storage"},
+      {"LOWER": "sop"}
+    ]
+  },
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "dicom", "OP": "?"},
+      {"LOWER": "de"},
+      {"TEXT": "-"},
+      {"LOWER": "identification"},
+      {"LOWER": {"IN": ["profile", "profiles"]}}
+    ]
+  },
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "dicom", "OP": "?"},
+      {"LOWER": {"IN": ["confidentiality", "deidentification", "anonymization"]}},
+      {"LOWER": {"IN": ["profile", "profiles"]}}
+    ]
+  },
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "ps3.15"},
+      {"LOWER": "confidentiality", "OP": "?"},
+      {"LOWER": {"IN": ["profile", "profiles"]}, "OP": "?"}
+    ]
+  },
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "dicom"},
+      {"LOWER": "data", "OP": "?"},
+      {"LOWER": {"IN": ["tag", "tags", "element", "elements", "attribute", "attributes"]}}
+    ]
+  },
+  {
+    "label": "DICOM_NODE_TYPE",
+    "pattern": [
+      {"LOWER": "data"},
+      {"LOWER": {"IN": ["element", "elements"]}}
+    ]
+  }
+]

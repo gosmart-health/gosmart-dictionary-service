@@ -9,7 +9,7 @@ import pytest
 
 from gosmart_dictionary_service.core.config import Settings
 from gosmart_dictionary_service.model.llm_config import LLM_Config
-from gosmart_dictionary_service.model.search import NLUIntent
+from gosmart_dictionary_service.model.search import NLUIntent, SearchEntityType
 from gosmart_dictionary_service.service.nlu_service import (
     ClinicalNLUService,
     NLUParserProtocol,
@@ -378,3 +378,41 @@ def test_prepare_parse_async_runs_reverse_lookups_concurrently_without_llm_wait(
     assert partial.synthesized_phrases == []
     assert len(ctx_notes) == 2
     assert elapsed < 0.14
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_types", "expected_subject"),
+    [
+        ("FIND CT IOD", [SearchEntityType.DICOM_CIOD], "CT"),
+        ("find ct iod", [SearchEntityType.DICOM_CIOD], "ct"),
+        ("FIND CT IOD (or Modules)", [SearchEntityType.DICOM_CIOD, SearchEntityType.DICOM_MODULE], "CT"),
+        ("FIND CT Modules", [SearchEntityType.DICOM_MODULE], "CT"),
+        ("FIND Patient Module", [SearchEntityType.DICOM_MODULE], "Patient"),
+        ("find patient module", [SearchEntityType.DICOM_MODULE], "patient"),
+        ("Find DICOM CIOD for CT", [SearchEntityType.DICOM_CIOD], "CT"),
+        ("Find DICOM Patient Module", [SearchEntityType.DICOM_MODULE], "Patient"),
+        ("Show me DICOM modules for CT Image", [SearchEntityType.DICOM_MODULE], "CT Image"),
+        ("Find Image Plane Macro", [SearchEntityType.DICOM_MACRO], "Image Plane"),
+        ("Find CT Image Storage SOP Class", [SearchEntityType.DICOM_SOP_CLASS], "CT Image"),
+        (
+            "Find confidentiality profile for Patient Name",
+            [SearchEntityType.DICOM_CONFIDENTIALITY_PROFILE],
+            "Patient Name",
+        ),
+        ("Find DICOM tag for slice thickness", [SearchEntityType.DICOM_ELEMENT], "slice thickness"),
+    ],
+)
+def test_clinical_nlu_routes_dicom_structural_node_queries_without_false_code_warnings(
+    query: str,
+    expected_types: List[SearchEntityType],
+    expected_subject: str,
+) -> None:
+    client = _MockNeo4jClient(code_systems=["LOINC", "SNOMED"], has_dicom=True)
+    svc = ClinicalNLUService(client=client)  # type: ignore[arg-type]
+
+    res = svc.parse(query, expand_with_llm=False)
+    assert res.intent == NLUIntent.SEARCH
+    assert res.extracted_codes == []
+    assert res.warnings == []
+    assert res.inferred_entity_types == expected_types
+    assert res.rewritten_query == expected_subject

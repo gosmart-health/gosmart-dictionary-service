@@ -322,3 +322,72 @@ async def test_chat_service_defaults_to_googleai_gemini_31_flash_lite() -> None:
     ai, model_ref = svc._get_or_create_genkit_client(cfg.model_copy(update={"api_key": ""}))
     assert ai is not None
     assert model_ref == "googleai/gemini-3.1-flash-lite"
+
+
+@pytest.mark.anyio
+async def test_chat_service_grounds_dicom_ciod_and_module_citations() -> None:
+    scripted_search = SearchResponse(
+        query="FIND Patient Module",
+        nlu=NLUParseResult(
+            raw_query="FIND Patient Module",
+            normalized_query="Patient Module",
+            rewritten_query="Patient",
+            intent=NLUIntent.SEARCH,
+            inferred_entity_types=[SearchEntityType.DICOM_MODULE],
+            provider="gosmart-nlu",
+        ),
+        total_hits=2,
+        hits=[
+            SearchHit(
+                id="uuid-mod-patient",
+                entity_type=SearchEntityType.DICOM_MODULE,
+                score=0.92,
+                match_sources=[MatchSource.FULLTEXT],
+                coding=FHIRCoding(
+                    system="http://gosmart.health/terminology/dicom-module",
+                    code="patient",
+                    display="Patient",
+                ),
+                macro="http://gosmart.health/terminology/dicom-module|patient|Patient",
+                properties={"description": "Specifies Attributes of the Patient."},
+            ),
+            SearchHit(
+                id="uuid-mod-patient-study",
+                entity_type=SearchEntityType.DICOM_MODULE,
+                score=0.88,
+                match_sources=[MatchSource.FULLTEXT],
+                coding=FHIRCoding(
+                    system="http://gosmart.health/terminology/dicom-module",
+                    code="patient-study",
+                    display="Patient Study",
+                ),
+                macro="http://gosmart.health/terminology/dicom-module|patient-study|Patient Study",
+                properties={"description": "Specifies Attributes of the Patient at the time of the Study."},
+            ),
+        ],
+        duration_ms=9.2,
+    )
+    stub_search = _StubSearchService(scripted_search)
+    captured: Dict[str, str] = {}
+
+    def _fake_generate(system_prompt: str, prompt: str, _cfg: LLM_Config) -> str:
+        captured["system"] = system_prompt
+        captured["prompt"] = prompt
+        return "Matching DICOM Patient Modules include `patient` (Patient) and `patient-study` (Patient Study)."
+
+    svc = DictionaryChatService(
+        llm_config_service=_StubLLMConfigService(LLM_Config(tag="inference-v1", provider="ollama", model="gemma4:e2b")),  # type: ignore[arg-type]
+        search_service=stub_search,  # type: ignore[arg-type]
+        settings=make_test_settings(),
+        generate_fn=_fake_generate,
+    )
+
+    resp = await svc.chat(ChatRequest(message="FIND Patient Module", scope="auto"))
+    assert len(resp.citations) == 2
+    assert resp.citations[0].entity_type == "DicomModule"
+    assert resp.citations[0].identifier == "patient"
+    assert resp.citations[1].identifier == "patient-study"
+    assert "DicomCIOD" in captured["system"]
+    assert "DicomModule" in captured["system"]
+    assert "[1] DicomModule patient — Patient" in captured["prompt"]
+    assert "[2] DicomModule patient-study — Patient Study" in captured["prompt"]

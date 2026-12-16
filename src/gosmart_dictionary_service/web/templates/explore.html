@@ -114,31 +114,31 @@
       <div class="explore-entity-header graph-explorer-header">
         <div>
           <div class="btn-row" style="margin-bottom:0.3rem;">
-            <span class="pill pill-schema">
+            <span id="graph-seed-badge" class="pill pill-schema">
               {{ seed_citation.vocabulary or (seed_citation.entity_type | replace('Dicom', 'DICOM ')) }}
             </span>
-            <span class="mono" style="font-weight:700;font-size:1rem;">{{ seed_citation.identifier }}</span>
+            <span id="graph-seed-identifier" class="mono" style="font-weight:700;font-size:1rem;">{{ seed_citation.identifier }}</span>
             {% if seed_citation.retired %}
-              <span class="pill pill-revoked">Deprecated / Retired</span>
+              <span id="graph-seed-status" class="pill pill-revoked">Deprecated / Retired</span>
             {% else %}
-              <span class="pill pill-active">Active</span>
+              <span id="graph-seed-status" class="pill pill-active">Active</span>
             {% endif %}
-            <span class="pill pill-info" title="1-hop & 2-hop neighborhood available for traversal">
+            <span id="graph-seed-neighborhood" class="pill pill-info" title="1-hop & 2-hop neighborhood available for traversal">
               Seed Neighborhood: {{ graph_node_count }} node{% if graph_node_count != 1 %}s{% endif %} · {{ graph_edge_count }} edge{% if graph_edge_count != 1 %}s{% endif %}
             </span>
           </div>
-          <h2 style="margin-bottom:0.15rem;">{{ seed_citation.name }}</h2>
+          <h2 id="graph-seed-title" style="margin-bottom:0.15rem;">{{ seed_citation.name }}</h2>
           <div class="muted" style="font-size:0.82rem;">
-            Single-click a node or edge to inspect · Double-click a node (or use Inspector) to expand neighbors
+            Single-click a node or edge to inspect · Double-click a node (or use Inspector) to expand neighbors or re-anchor
           </div>
         </div>
 
         <div class="btn-row">
           {% if table_mode_url %}
-            <a href="{{ table_mode_url }}" class="btn btn-secondary btn-sm">Table View</a>
+            <a id="graph-table-mode-link" href="{{ table_mode_url }}" class="btn btn-secondary btn-sm">Table View</a>
           {% endif %}
           {% if ask_chat_url %}
-            <a href="{{ ask_chat_url }}" class="btn btn-primary btn-sm">Ask AI Chat &rarr;</a>
+            <a id="graph-ask-chat-link" href="{{ ask_chat_url }}" class="btn btn-primary btn-sm">Ask AI Chat &rarr;</a>
           {% endif %}
         </div>
       </div>

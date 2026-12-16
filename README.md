@@ -37,7 +37,7 @@ gosmart-dictionary-service/
 ├── docker/                            # Dockerfile, compose, and release script (imanabu/gosmart-dictionary-service)
 ├── pyproject.toml                     # Project metadata, dependencies, NLU entry points, tool config
 ├── .env.example                       # Sample GOSMART_DS_* configuration
-├── training/                          # spaCy NLU training corpus (`config.json`, `find_coding_schema/`)
+├── training/                          # spaCy NLU training corpus (`config.json`, `find_coding_schema/`, `find_dicom_node/`)
 ├── nlu_models/                        # Trained `gosmart-clinical-nlu` spaCy bundle (`intent_models.zip`)
 ├── devop-scripts/                     # Operational scripts (`nlu-train.sh`)
 ├── notebooks/                         # Interactive Jupyter playgrounds (DICOM & Clinical Terms)
@@ -53,7 +53,7 @@ gosmart-dictionary-service/
 │       ├── actor/                     # Pykka ThreadingActors (Ingestion + GraphQuery/Embedding/LLMExpansion pools)
 │       ├── ingestor/                  # Batched Neo4j dictionary ingesters (DicomIngesterService, ClinicalTermsIngesterService)
 │       ├── model/                     # Pydantic domain models (System, Auth, LLM_Config, Embedding, Search, DICOM, Clinical)
-│       ├── nlu/                       # External `gosmart-clinical-nlu` intent specs (`find_coding_schema`)
+│       ├── nlu/                       # External `gosmart-clinical-nlu` intent specs (`find_coding_schema`, `find_dicom_node`)
 │       └── service/                   # Core business services (System, User, Email, Chat, LLMConfig, Embedding, Search, ClinicalNLU, MCP)
 ├── tests/
 │   ├── conftest.py                    # Shared fixtures (TestClient)
@@ -182,7 +182,7 @@ Container build files, compose configuration, and the release script live under 
 
 ### Training the spaCy NLU Model (`gosmart-clinical-nlu`)
 
-GoSmart DS registers the `find_coding_schema` intent plugin via the `gosmart_clinical_nlu.intents` entry point ([`src/gosmart_dictionary_service/nlu/find_coding_schema.py`](./src/gosmart_dictionary_service/nlu/find_coding_schema.py)) with training data under [`training/find_coding_schema/`](./training/find_coding_schema/):
+GoSmart DS registers the `find_coding_schema` ([`src/gosmart_dictionary_service/nlu/find_coding_schema.py`](./src/gosmart_dictionary_service/nlu/find_coding_schema.py)) and `find_dicom_node` ([`src/gosmart_dictionary_service/nlu/find_dicom_node.py`](./src/gosmart_dictionary_service/nlu/find_dicom_node.py)) intent plugins via the `gosmart_clinical_nlu.intents` entry point with training data under [`training/find_coding_schema/`](./training/find_coding_schema/) and [`training/find_dicom_node/`](./training/find_dicom_node/):
 
 ```bash
 # List discovered built-in and external intents
@@ -200,7 +200,7 @@ uv run gosmart-clinical-nlu parse --model nlu_models/intent_models.zip "Look up 
 
 `SearchService` ([`src/gosmart_dictionary_service/service/search_service.py`](./src/gosmart_dictionary_service/service/search_service.py)) pairs with `ClinicalNLUService` ([`src/gosmart_dictionary_service/service/nlu_service.py`](./src/gosmart_dictionary_service/service/nlu_service.py)) to run every query through a 5-stage grounded discovery pipeline:
 
-1. **Trained spaCy NLU Extraction**: Loads `nlu_models/intent_models.zip` via `gosmart-clinical-nlu` to extract coding schemas, clinical codes, DICOM tags, and DICOM UIDs, and dynamically alerts the caller via `SearchResponse.warnings` when a mentioned schema is not loaded in the active Neo4j database (e.g., demo subsets or unsupported schemas like `RxNorm`).
+1. **Trained spaCy NLU Extraction**: Loads `nlu_models/intent_models.zip` via `gosmart-clinical-nlu` to extract coding schemas, clinical codes, DICOM tags/UIDs (`find_coding_schema`), and DICOM graph node types (`find_dicom_node`: `DicomCIOD`, `DicomModule`, `DicomMacro`, `DicomSOPClass`, `DicomConfidentialityProfile`, `DicomElement`), stripping node-type specifiers to isolate the target subject phrase and dynamically alerting callers via `SearchResponse.warnings` when a mentioned schema is not loaded in the active Neo4j database.
 2. **Deterministic Exact Hits (`score = 1.0`)**: Resolved codes/tags remain at the top of `hits` with `MatchSource.EXACT_CODE` (unknown codes in loaded schemas emit a warning and are skipped so raw numbers are never hallucinated).
 3. **Reverse-Lookup Query Rewriting**: Replaces extracted code spans in the query string with their human-readable Neo4j `Concept.display` / `DicomElement.name` (`nlu.rewritten_query`).
 4. **Wave 1 Concurrent Discovery + LLM Alternate Phrase Synthesis (`gemini-3.1-flash-lite`)**: Dispatches LLM synonym synthesis (`LLMExpansionActor` pool over active `inference-v1` `LLM_Config`) concurrently alongside deterministic exact lookups, primary query embedding (`EmbeddingActor` pool with LRU/TTL vector cache), and primary Clinical/DICOM Neo4j full-text + parent convergence retrieval (`GraphQueryActor` pool).

@@ -2,8 +2,8 @@
 (function () {
   "use strict";
 
-  var m = window.m;
-  var cytoscape = window.cytoscape;
+  var m = typeof window !== "undefined" ? window.m : null;
+  var cytoscape = typeof window !== "undefined" ? window.cytoscape : null;
 
   var CATEGORY_GROUPS = {
     hierarchy: {
@@ -283,6 +283,7 @@
       selected: null, // { kind: 'node'|'edge', id: string }
       inspectorFilter: "",
       loadingNodeId: null,
+      reanchoringNodeId: null,
       statusMessage: "",
       errorMessage: "",
       cy: null
@@ -295,12 +296,13 @@
       listNodes.forEach(function (n) {
         var existing = store.nodesById[n.id];
         if (!existing) {
-          store.nodesById[n.id] = Object.assign({}, n);
+          store.nodesById[n.id] = Object.assign({}, n, {
+            is_seed: Boolean(n.id === store.seedId)
+          });
         } else {
-          // Preserve is_seed=true for the original seed, merge richer properties if available
-          var keepSeed = Boolean(existing.is_seed);
+          // Keep is_seed strictly aligned with the active store.seedId, merging richer properties if available
           store.nodesById[n.id] = Object.assign({}, existing, n, {
-            is_seed: keepSeed || Boolean(n.id === store.seedId),
+            is_seed: Boolean(n.id === store.seedId),
             properties: Object.assign({}, existing.properties || {}, n.properties || {})
           });
         }
@@ -719,6 +721,139 @@
       m.redraw();
     }
 
+    function buildGraphModeUrl(node) {
+      var baseUrl = (node && node.drilldown_url) || "/explore?id=" + encodeURIComponent(node ? node.id : "");
+      if (/[?&]mode=graph(?:&|$)/.test(baseUrl)) return baseUrl;
+      var sep = baseUrl.indexOf("?") === -1 ? "?" : "&";
+      return baseUrl + sep + "mode=graph";
+    }
+
+    function syncGraphPageChrome(node, cacheEntry) {
+      if (typeof document === "undefined" || !node) return;
+      var identifier = getNodeIdentifier(node);
+      var displayName = node.display || identifier;
+      var props = node.properties || {};
+      var retired = Boolean(props.retired || props.deprecated);
+      var nbNodeCount = 1 + (cacheEntry && Array.isArray(cacheEntry.neighborIds) ? cacheEntry.neighborIds.length : 0);
+      var nbEdgeCount = cacheEntry && Array.isArray(cacheEntry.edgeIds) ? cacheEntry.edgeIds.length : 0;
+
+      var badgeEl = document.getElementById("graph-seed-badge");
+      if (badgeEl) badgeEl.textContent = getNodeBadge(node);
+
+      var idEl = document.getElementById("graph-seed-identifier");
+      if (idEl) idEl.textContent = identifier;
+
+      var statusEl = document.getElementById("graph-seed-status");
+      if (statusEl) {
+        statusEl.textContent = retired ? "Deprecated / Retired" : "Active";
+        statusEl.className = retired ? "pill pill-revoked" : "pill pill-active";
+      }
+
+      var nbEl = document.getElementById("graph-seed-neighborhood");
+      if (nbEl) {
+        nbEl.textContent =
+          "Seed Neighborhood: " +
+          nbNodeCount +
+          " node" +
+          (nbNodeCount === 1 ? "" : "s") +
+          " \u00B7 " +
+          nbEdgeCount +
+          " edge" +
+          (nbEdgeCount === 1 ? "" : "s");
+      }
+
+      var titleEl = document.getElementById("graph-seed-title");
+      if (titleEl) titleEl.textContent = displayName;
+
+      var tableLink = document.getElementById("graph-table-mode-link");
+      if (tableLink && node.drilldown_url) {
+        tableLink.setAttribute("href", node.drilldown_url);
+      }
+
+      var askLink = document.getElementById("graph-ask-chat-link");
+      if (askLink) {
+        var askPrompt = "Explain " + identifier + " (" + displayName + ") and its related ontology concepts";
+        askLink.setAttribute("href", "/chat?q=" + encodeURIComponent(askPrompt));
+      }
+
+      if (typeof document.title === "string") {
+        var suffixIdx = document.title.indexOf(" \u2014 Ontology Explorer");
+        var suffix = suffixIdx !== -1 ? document.title.slice(suffixIdx) : " \u2014 Ontology Explorer";
+        document.title = identifier + suffix;
+      }
+    }
+
+    function centerSingleSeedOnCanvas() {
+      if (!store.cy) return;
+      var seedEle = store.cy.getElementById(store.seedId);
+      if (seedEle && seedEle.length > 0) {
+        seedEle.position({ x: 0, y: 0 });
+      }
+      store.cy.zoom(1);
+      store.cy.center();
+    }
+
+    function reanchorNode(nodeId, options) {
+      var opts = options || {};
+      if (!nodeId || !store.nodesById[nodeId]) return Promise.resolve(false);
+      if (nodeId === store.seedId && !opts.force) return Promise.resolve(false);
+
+      store.reanchoringNodeId = nodeId;
+      store.errorMessage = "";
+      if (m && typeof m.redraw === "function") m.redraw();
+
+      return fetchNeighborhoodIfNeeded(nodeId)
+        .then(function (cacheEntry) {
+          if (!cacheEntry) return false;
+
+          store.seedId = nodeId;
+          Object.keys(store.nodesById).forEach(function (id) {
+            store.nodesById[id].is_seed = id === nodeId;
+          });
+
+          // Clear prior traversal path and leave the new anchor un-expanded (0 neighbors on canvas)
+          store.visibleNodeIds = {};
+          store.parentByNodeId = {};
+          store.childrenByNodeId = {};
+          store.visibleNodeIds[nodeId] = true;
+          store.selected = { kind: "node", id: nodeId };
+          store.inspectorFilter = "";
+
+          var anchorNode = store.nodesById[nodeId];
+          if (store.cy) {
+            store.cy.elements().remove();
+            store.cy.add([{ group: "nodes", data: buildCyNodeData(anchorNode), position: { x: 0, y: 0 } }]);
+            syncVisualClasses();
+            centerSingleSeedOnCanvas();
+          }
+
+          syncGraphPageChrome(anchorNode, cacheEntry);
+
+          if (!opts.skipHistoryPush && typeof window !== "undefined" && window.history && window.history.pushState) {
+            try {
+              window.history.pushState({ seedId: nodeId }, "", buildGraphModeUrl(anchorNode));
+            } catch (_histErr) {
+              // Ignore restricted history API contexts
+            }
+          }
+
+          var availCount = cacheEntry.neighborIds ? cacheEntry.neighborIds.length : 0;
+          store.statusMessage =
+            "Re-anchored to " +
+            getNodeIdentifier(anchorNode) +
+            (availCount > 0
+              ? " (" + availCount + " connected neighbor" + (availCount === 1 ? "" : "s") + " ready to expand)."
+              : ".");
+          store.errorMessage = "";
+          return true;
+        })
+        .finally(function () {
+          store.reanchoringNodeId = null;
+          syncVisualClasses();
+          if (m && typeof m.redraw === "function") m.redraw();
+        });
+    }
+
     function resetToSeed() {
       store.visibleNodeIds = {};
       store.parentByNodeId = {};
@@ -726,7 +861,19 @@
       store.visibleNodeIds[store.seedId] = true;
 
       var seedCache = store.neighborhoodCache[store.seedId];
-      var initialNeighbors = seedCache ? seedCache.neighborIds.slice(0, store.expansionWidth) : [];
+      var matchingNeighbors = seedCache
+        ? seedCache.neighborIds.filter(function (nid) {
+            return seedCache.edgeIds.some(function (eid) {
+              var e = store.edgesById[eid];
+              if (!e) return false;
+              var connects =
+                (e.source_id === store.seedId && e.target_id === nid) ||
+                (e.source_id === nid && e.target_id === store.seedId);
+              return connects && Boolean(store.activeGroups[e.group]);
+            });
+          })
+        : [];
+      var initialNeighbors = matchingNeighbors.slice(0, store.expansionWidth);
       initialNeighbors.forEach(function (nid) {
         store.visibleNodeIds[nid] = true;
         registerChild(store.seedId, nid);
@@ -747,7 +894,11 @@
         store.cy.add(elements);
         store.selected = { kind: "node", id: store.seedId };
         syncVisualClasses();
-        runLayout(store.layoutName);
+        if (Object.keys(store.visibleNodeIds).length <= 1) {
+          centerSingleSeedOnCanvas();
+        } else {
+          runLayout(store.layoutName);
+        }
       } else {
         store.selected = { kind: "node", id: store.seedId };
       }
@@ -758,7 +909,7 @@
         store.expansionWidth +
         ").";
       store.errorMessage = "";
-      m.redraw();
+      if (m && typeof m.redraw === "function") m.redraw();
     }
 
     function getNeighborsForInspector(nodeId) {
@@ -805,10 +956,12 @@
     store.selectEdge = selectEdge;
     store.handleNodeSingleClick = handleNodeSingleClick;
     store.runLayout = runLayout;
+    store.reanchorNode = reanchorNode;
     store.resetToSeed = resetToSeed;
     store.getNeighborsForInspector = getNeighborsForInspector;
     store.buildCyNodeData = buildCyNodeData;
     store.buildCyEdgeData = buildCyEdgeData;
+    store.buildGraphModeUrl = buildGraphModeUrl;
 
     return store;
   }
@@ -830,6 +983,7 @@
     var themeObserver = null;
     var mediaQuery = null;
     var mediaListener = null;
+    var popstateListener = null;
 
     function refreshTheme() {
       if (!store.cy) return;
@@ -908,6 +1062,23 @@
             mediaQuery.addEventListener("change", mediaListener);
           }
         }
+        if (window.history && window.history.replaceState) {
+          try {
+            window.history.replaceState({ seedId: store.seedId }, "", window.location.href);
+          } catch (_replaceErr) {
+            // Ignore restricted history API contexts
+          }
+        }
+        popstateListener = function (evt) {
+          var targetSeedId = evt && evt.state && evt.state.seedId;
+          if (!targetSeedId || targetSeedId === store.seedId) return;
+          if (store.nodesById[targetSeedId]) {
+            store.reanchorNode(targetSeedId, { skipHistoryPush: true });
+          } else {
+            window.location.reload();
+          }
+        };
+        window.addEventListener("popstate", popstateListener);
       },
       onremove: function () {
         if (themeObserver) {
@@ -916,6 +1087,10 @@
         }
         if (mediaQuery && mediaListener && mediaQuery.removeEventListener) {
           mediaQuery.removeEventListener("change", mediaListener);
+        }
+        if (popstateListener) {
+          window.removeEventListener("popstate", popstateListener);
+          popstateListener = null;
         }
         if (store.cy) {
           store.cy.destroy();
@@ -1039,7 +1214,7 @@
           "button.btn.btn-secondary.btn-xs",
           {
             type: "button",
-            title: "Reset canvas back to initial seed node",
+            title: "Reset canvas back to current anchor seed",
             onclick: function () {
               store.resetToSeed();
             }
@@ -1142,13 +1317,27 @@
           "button.btn.btn-primary.btn-xs",
           {
             type: "button",
-            disabled: isLoading,
+            disabled: isLoading || store.reanchoringNodeId !== null,
             onclick: function () {
               store.expandNode(node.id);
             }
           },
           isLoading ? "Loading\u2026" : "Expand (+" + store.expansionWidth + ")"
         ),
+        node.id !== store.seedId
+          ? m(
+              "button.btn.btn-secondary.btn-xs",
+              {
+                type: "button",
+                disabled: store.loadingNodeId !== null || store.reanchoringNodeId !== null,
+                title: "Make this node the new starting seed and clear the previous path",
+                onclick: function () {
+                  store.reanchorNode(node.id);
+                }
+              },
+              store.reanchoringNodeId === node.id ? "Re-anchoring\u2026" : "Re-anchor"
+            )
+          : null,
         descendants.length > 0
           ? m(
               "button.btn.btn-secondary.btn-xs",
@@ -1393,6 +1582,7 @@
         m("ul.inspector-hints", [
           m("li", [m("strong", "Single-click node: "), "Inspect metadata & pick individual neighbors to add."]),
           m("li", [m("strong", "Double-click node: "), "Expand next N neighbor(s) based on Expand Width."]),
+          m("li", [m("strong", "Re-anchor button: "), "Make the selected node the new starting seed and clear the previous path."]),
           m("li", [m("strong", "Re-click parent node: "), "Collapses its descendant chain when 'Collapse chain on re-click' is checked."]),
           m("li", [m("strong", "Single-click edge: "), "Inspect relationship predicate & DICOM/clinical attributes."]),
           m("li", [m("strong", "Drag / Scroll: "), "Pan canvas, reposition nodes, or zoom in/out."])
@@ -1471,9 +1661,15 @@
     m.mount(mountEl, createGraphExplorerApp(payload));
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", boot);
-  } else {
-    boot();
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { createExplorerStore: createExplorerStore };
+  }
+
+  if (typeof document !== "undefined") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", boot);
+    } else {
+      boot();
+    }
   }
 })();

@@ -24,6 +24,11 @@ from gosmart_dictionary_service.nlu.find_coding_schema import (
     normalize_dicom_tag,
     normalize_dicom_uid,
 )
+from gosmart_dictionary_service.nlu.find_dicom_node import (
+    FIND_DICOM_NODE_SPEC,
+    DicomNodeQueryIntent,
+    normalize_dicom_node_type,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TRAINING_DIR = REPO_ROOT / "training"
@@ -209,14 +214,75 @@ def test_trained_bundle_parses_positive_utterances(
     [
         "Hello",
         "What is the weather today?",
-        "Find DICOM tag for slice thickness",
         "Find SNOMED codes for heart attack",
         "What is acute pneumonia?",
         "Look up LOINC tests for cholesterol",
         "Search ICD-10 for asthma",
-        "Show me DICOM modules for CT Image",
     ],
 )
 def test_trained_bundle_rejects_negative_utterances(trained_models, utterance: str) -> None:
     result = parse_utterance(utterance, trained_models)
     assert result.status == "low_confidence", f"Expected low_confidence for {utterance!r}, got {result}"
+
+
+def test_find_dicom_node_intent_spec_and_corpus(corpus) -> None:
+    intent_names = [item.name for item in corpus.intents]
+    assert "find_dicom_node" in intent_names
+
+    discovered = get_intent_spec("find_dicom_node")
+    assert discovered == FIND_DICOM_NODE_SPEC
+    assert set(discovered.entity_map) == {"DICOM_NODE_TYPE"}
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("IOD", "DicomCIOD"),
+        ("iods", "DicomCIOD"),
+        ("CIOD", "DicomCIOD"),
+        ("DICOM CIOD", "DicomCIOD"),
+        ("Composite IOD", "DicomCIOD"),
+        ("Module", "DicomModule"),
+        ("modules", "DicomModule"),
+        ("DICOM Module", "DicomModule"),
+        ("Macro", "DicomMacro"),
+        ("Functional Group Macros", "DicomMacro"),
+        ("SOP Class", "DicomSOPClass"),
+        ("Storage SOP Classes", "DicomSOPClass"),
+        ("Confidentiality Profile", "DicomConfidentialityProfile"),
+        ("de-identification profiles", "DicomConfidentialityProfile"),
+        ("PS3.15", "DicomConfidentialityProfile"),
+        ("DICOM tag", "DicomElement"),
+        ("Data Element", "DicomElement"),
+    ],
+)
+def test_normalize_dicom_node_type(raw: str, expected: str) -> None:
+    assert normalize_dicom_node_type(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("utterance", "expected_node_type"),
+    [
+        ("FIND CT IOD", "DicomCIOD"),
+        ("find ct iod", "DicomCIOD"),
+        ("Find DICOM CIOD for CT", "DicomCIOD"),
+        ("FIND CT Modules", "DicomModule"),
+        ("FIND Patient Module", "DicomModule"),
+        ("find patient module", "DicomModule"),
+        ("Show me DICOM modules for CT Image", "DicomModule"),
+        ("Find Pixel Measures Macro", "DicomMacro"),
+        ("Find CT Image Storage SOP Class", "DicomSOPClass"),
+        ("Find Confidentiality Profile for Patient Name", "DicomConfidentialityProfile"),
+        ("Find DICOM tag for slice thickness", "DicomElement"),
+    ],
+)
+def test_trained_bundle_parses_dicom_node_utterances(
+    trained_models,
+    utterance: str,
+    expected_node_type: str,
+) -> None:
+    result = parse_utterance(utterance, trained_models)
+    assert result.status == "matched", f"Expected matched for {utterance!r}, got {result}"
+    assert result.intent == "find_dicom_node"
+    assert isinstance(result.data, DicomNodeQueryIntent)
+    assert result.data.node_type == expected_node_type

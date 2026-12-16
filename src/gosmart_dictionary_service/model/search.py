@@ -33,12 +33,7 @@ DICOM_ENTITY_TYPES: FrozenSet[SearchEntityType] = frozenset(
         SearchEntityType.DICOM_CONFIDENTIALITY_PROFILE,
     }
 )
-DEFAULT_UNIFIED_ENTITY_TYPES: FrozenSet[SearchEntityType] = frozenset(
-    {
-        SearchEntityType.CONCEPT,
-        SearchEntityType.DICOM_ELEMENT,
-    }
-)
+DEFAULT_UNIFIED_ENTITY_TYPES: FrozenSet[SearchEntityType] = CLINICAL_ENTITY_TYPES | DICOM_ENTITY_TYPES
 
 
 class ResponseFormat(StrEnum):

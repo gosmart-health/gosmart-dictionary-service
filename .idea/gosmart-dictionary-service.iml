@@ -7,7 +7,7 @@
       <excludeFolder url="file://$MODULE_DIR$/data-source" />
       <excludeFolder url="file://$MODULE_DIR$/logs" />
     </content>
-    <orderEntry type="jdk" jdkName="~\Development\dicom-fhir\gosmart-dictionary-service\.venv" jdkType="Python SDK" />
+    <orderEntry type="jdk" jdkName="~/development/dicom-fhir/gosmart-dictionary-service/.venv" jdkType="Python SDK" />
     <orderEntry type="sourceFolder" forTests="false" />
   </component>
 </module>
